@@ -1,3 +1,4 @@
+"""Service for generating text embeddings using OpenAI API."""
 import logging
 import os
 import time
@@ -8,9 +9,6 @@ from openai import APIError, OpenAI, RateLimitError
 from app.constants import DEFAULT_EMBEDDING_MODEL, DEFAULT_MAX_RETRIES
 
 logger = logging.getLogger(__name__)
-
-
-"""Service for generating text embeddings using OpenAI API."""
 
 
 class EmbeddingService:

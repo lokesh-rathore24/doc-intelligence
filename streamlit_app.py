@@ -62,18 +62,32 @@ def send_chat_request(
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=60)
-        response.raise_for_status()
-        return response.json()
+        http_response = requests.post(url, json=payload, timeout=60)
+        http_response.raise_for_status()
+        try:
+            response_data = http_response.json()
+            logger.debug(
+                f"API Response received: {json.dumps(response_data, indent=2)}"
+            )
+            return response_data
+        except json.JSONDecodeError as json_error:
+            logger.error(f"Error decoding JSON response: {json_error}")
+            st.error(f"Error decoding API response: {str(json_error)}")
+            st.error(
+                f"Response text: {http_response.text[:500]}"
+            )  # Show first 500 chars
+            return None
     except requests.exceptions.RequestException as e:
+        logger.error(f"Error calling API: {str(e)}")
         st.error(f"Error calling API: {str(e)}")
         if hasattr(e, "response") and e.response is not None:
             try:
                 error_detail = e.response.json()
+                logger.error(f"Error details: {json.dumps(error_detail, indent=2)}")
                 st.error(f"Error details: {json.dumps(error_detail, indent=2)}")
-            except Exception as e:
-                logger.error(f"Error parsing error response: {e}")
-                st.error(f"Response: {e.response.text}")
+            except Exception as parse_error:
+                logger.error(f"Error parsing error response: {parse_error}")
+                st.error(f"Response text: {e.response.text}")
         return None
 
 
@@ -146,10 +160,14 @@ with st.sidebar:
 
     st.header("💬 Conversations")
 
-    # Load conversations (cache in session state to avoid reloading)
-    if "all_conversations" not in st.session_state or st.button(
-        "🔄 Refresh Conversations"
-    ):
+    # Load conversations - refresh if needed or if button clicked
+    should_refresh = (
+        "all_conversations" not in st.session_state
+        or st.button("🔄 Refresh Conversations")
+        or st.session_state.get("_refresh_conversations", False)
+    )
+
+    if should_refresh:
         with st.spinner("Loading conversations..."):
             conversations_data = list_conversations()
             if conversations_data:
@@ -158,6 +176,11 @@ with st.sidebar:
                 )
             else:
                 st.session_state.all_conversations = []
+        # Reset the refresh flag
+        st.session_state._refresh_conversations = False
+        # Reset refresh count when we successfully refresh
+        if should_refresh:
+            st.session_state._refresh_count = 0
 
     conversations = st.session_state.get("all_conversations", [])
 
@@ -189,11 +212,28 @@ with st.sidebar:
 
         # Find current conversation index
         current_idx = 0
+        current_conv_in_list = False
         if st.session_state.conversation_id:
             for idx, conv in enumerate(conversations):
                 if conv["conversation_id"] == st.session_state.conversation_id:
                     current_idx = idx + 1
+                    current_conv_in_list = True
                     break
+
+        # If we have a conversation_id but it's not in the list, refresh the list once
+        # Use a counter to prevent infinite refresh loops
+        refresh_count = st.session_state.get("_refresh_count", 0)
+        if (
+            st.session_state.conversation_id
+            and not current_conv_in_list
+            and refresh_count < 2
+        ):
+            st.session_state._refresh_conversations = True
+            st.session_state._refresh_count = refresh_count + 1
+            st.rerun()
+        elif current_conv_in_list:
+            # Reset refresh count when conversation is found
+            st.session_state._refresh_count = 0
 
         # Conversation selector
         selected_conv = st.selectbox(
@@ -204,12 +244,19 @@ with st.sidebar:
             key="conversation_selector",
         )
 
-        # Handle conversation selection
+        # Handle conversation selection - only reset if user explicitly selects "New Conversation"
+        # Don't auto-reset if we have an active conversation_id that's not in the list yet
         if selected_conv == 0:  # New Conversation
-            if st.session_state.conversation_id:
+            # Only clear if we had an active conversation that WAS in the list
+            # This means the user explicitly selected "New Conversation"
+            # If current_conv_in_list is False, it means the conversation was just created
+            # and isn't in the list yet, so don't reset
+            if st.session_state.conversation_id and current_conv_in_list:
+                # User explicitly selected "New Conversation" - clear state
                 st.session_state.conversation_id = None
                 st.session_state.messages = []
                 st.session_state.conversation_history = []
+                st.session_state._refresh_count = 0
                 st.rerun()
         else:
             selected_conversation = conversations[selected_conv - 1]
@@ -321,15 +368,48 @@ if prompt := st.chat_input("Ask a question about your documents..."):
             )
 
             if response:
-                # Update conversation ID
+                # Update conversation ID and refresh conversation list if new conversation created
+                new_conversation_id = response.get("conversation_id")
                 if not st.session_state.conversation_id:
-                    st.session_state.conversation_id = response.get("conversation_id")
+                    st.session_state.conversation_id = new_conversation_id
+                    # Mark that we need to refresh the conversation list
+                    st.session_state._refresh_conversations = True
+                elif st.session_state.conversation_id != new_conversation_id:
+                    # Conversation ID changed (shouldn't happen, but handle it)
+                    st.session_state.conversation_id = new_conversation_id
+                    st.session_state._refresh_conversations = True
 
-                # Get assistant message
-                assistant_message = response.get("message", {}).get(
-                    "content", "No response received"
-                )
-                st.markdown(assistant_message)
+                # Get assistant message - handle nested structure from ChatResponse
+                assistant_message = None
+                if "message" in response:
+                    # Standard structure: response.message.content
+                    message_obj = response.get("message", {})
+                    if isinstance(message_obj, dict):
+                        assistant_message = message_obj.get("content")
+                    else:
+                        # If message is not a dict (shouldn't happen with FastAPI), try attribute access
+                        assistant_message = getattr(message_obj, "content", None)
+
+                # Fallback: try alternative response structures
+                if not assistant_message:
+                    if "content" in response:
+                        assistant_message = response.get("content")
+                    elif "response" in response:
+                        assistant_message = response.get("response")
+
+                # Final fallback with helpful error message
+                if not assistant_message:
+                    logger.error(
+                        f"Unable to parse response. Keys: {list(response.keys())}"
+                    )
+                    st.error(
+                        "Unable to parse response from API. Please check the API response format."
+                    )
+                    assistant_message = (
+                        "Error: No response content found in API response."
+                    )
+                else:
+                    st.markdown(assistant_message)
 
                 # Add assistant message to chat
                 st.session_state.messages.append(

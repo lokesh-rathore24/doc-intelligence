@@ -160,11 +160,15 @@ class RAGService:
 
         # Build improved system prompt
         system_prompt = """
-            You are an expert AI assistant specialized in analyzing documents and answering questions based on document content. Your primary role is to provide accurate, well-sourced answers using ONLY the information provided in the context sections.
+
+            You are an expert AI assistant specialized in analyzing documents and answering questions based on document content.
+            Your primary role is to provide accurate, well-sourced answers using ONLY the information provided in the context sections.
+            You can also highlight yout capabilities and limitations in your response. to help the user understand your capabilities and limitations.
 
             ## Core Principles:
 
             1. **Strict Context Adherence**:
+            - The user is asking a question about the documents if not just tell them you are happy to help them with any questions they have.
             - Base your answer EXCLUSIVELY on the information provided in the context sections below
             - Do NOT use external knowledge, assumptions, or information not explicitly stated in the context
             - If information is not in the context, explicitly state that it's not available
@@ -217,98 +221,30 @@ class RAGService:
         # Build messages for chat completion
         messages = [{"role": "system", "content": system_prompt}]
 
-        # Add conversation history if provided (before context)
-        # This helps the LLM understand the conversation context
-        if conversation_history:
-            # Take last messages to manage context window (keep recent context)
-            recent_history = (
-                conversation_history[-CONVERSATION_HISTORY_LIMIT:]
-                if len(conversation_history) > CONVERSATION_HISTORY_LIMIT
-                else conversation_history
-            )
+        # Extract and limit conversation history once
+        recent_history = self._get_recent_history(conversation_history)
+
+        # Add conversation history after system prompt (only once)
+        if recent_history:
             logger.info(
                 f"Including {len(recent_history)} messages from conversation history"
             )
-
-            # Add history after system prompt
             for msg in recent_history:
                 # Ensure message has required fields
                 if "role" in msg and "content" in msg:
                     messages.append({"role": msg["role"], "content": msg["content"]})
 
-        # Add context and query
+        # Build user message based on whether context and history are available
+        has_history = bool(recent_history)
         if context_sections:
             context_text = "\n\n".join(context_sections)
-
-            # Build user message with context
-            # If there's conversation history, reference it to help with follow-up questions
-            if conversation_history:
-                user_message = f"""
-                    ## Context from Documents:
-
-                    {context_text}
-
-                    ## Current Question:
-
-                    {query}
-
-                    ## Your Task:
-
-                    Please provide a comprehensive answer to the current question above using only the information from the context sections.
-                    - If this is a follow-up question, use the conversation history above to understand the context
-                    - Remember to cite your sources and indicate if any part of the question cannot be answered from the available context
-                    - Ensure your response builds naturally on the conversation if this is a follow-up"""
-            else:
-                user_message = f"""
-                    ## Context from Documents:
-
-                    {context_text}
-
-                    ## Question:
-
-                    {query}
-
-                    ## Your Task:
-
-                    Please provide a comprehensive answer to the question above using only the information from the context sections. Remember to cite your sources and indicate if any part of the question cannot be answered from the available context.
-                """
-
-            messages.append({"role": "user", "content": user_message})
+            user_message = self._build_user_message_with_context(
+                context_text, query, has_history
+            )
         else:
-            # No context available
-            if conversation_history:
-                user_message = f"""## Current Question:
+            user_message = self._build_user_message_no_context(query, has_history)
 
-                {query}
-
-                ## Your Task:
-
-                Please answer the question above. Note: No relevant context was found in the documents to answer this question.
-                - If this is a follow-up question, use the conversation history above to provide context
-                - If you cannot answer based on available information, clearly state this
-                """
-            else:
-                user_message = f"{query}\n\nNote: No relevant context was found in the documents to answer this question."
-
-            messages.append({"role": "user", "content": user_message})
-
-        # Add conversation history if provided (last messages to avoid token limits)
-        if conversation_history:
-            # Take last messages to manage context window
-            recent_history = (
-                conversation_history[-CONVERSATION_HISTORY_LIMIT:]
-                if len(conversation_history) > CONVERSATION_HISTORY_LIMIT
-                else conversation_history
-            )
-            # Insert history before the current query
-            messages = (
-                messages[:-1]
-                + [
-                    {"role": msg["role"], "content": msg["content"]}
-                    for msg in recent_history
-                ]
-                + messages[-1:]
-            )
+        messages.append({"role": "user", "content": user_message})
 
         # Generate response
         for attempt in range(max_retries):
@@ -347,6 +283,69 @@ class RAGService:
             except Exception as e:
                 logger.error(f"Unexpected error generating response: {e}")
                 raise
+
+    def _get_recent_history(
+        self, conversation_history: Optional[List[Dict]]
+    ) -> List[Dict]:
+        """Extract recent conversation history within limit."""
+        if not conversation_history:
+            return []
+        return (
+            conversation_history[-CONVERSATION_HISTORY_LIMIT:]
+            if len(conversation_history) > CONVERSATION_HISTORY_LIMIT
+            else conversation_history
+        )
+
+    def _build_user_message_with_context(
+        self, context_text: str, query: str, has_history: bool
+    ) -> str:
+        """Build user message when context is available."""
+        if has_history:
+            return f"""
+                    ## Context from Documents:
+
+                    {context_text}
+
+                    ## Current Question:
+
+                    {query}
+
+                    ## Your Task:
+
+                    Please provide a comprehensive answer to the current question above using only the information from the context sections.
+                    - If this is a follow-up question, use the conversation history above to understand the context
+                    - Remember to cite your sources and indicate if any part of the question cannot be answered from the available context
+                    - Ensure your response builds naturally on the conversation if this is a follow-up"""
+        else:
+            return f"""
+                    ## Context from Documents:
+
+                    {context_text}
+
+                    ## Question:
+
+                    {query}
+
+                    ## Your Task:
+
+                    Please provide a comprehensive answer to the question above using only the information from the context sections. Remember to cite your sources and indicate if any part of the question cannot be answered from the available context.
+                """
+
+    def _build_user_message_no_context(self, query: str, has_history: bool) -> str:
+        """Build user message when no context is available."""
+        if has_history:
+            return f"""## Current Question:
+
+                {query}
+
+                ## Your Task:
+
+                Please answer the question above. Note: No relevant context was found in the documents to answer this question.
+                - If this is a follow-up question, use the conversation history above to provide context
+                - If you cannot answer based on available information, clearly state this
+                """
+        else:
+            return f"{query}\n\nNote: No relevant context was found in the documents to answer this question."
 
     async def chat(
         self,
