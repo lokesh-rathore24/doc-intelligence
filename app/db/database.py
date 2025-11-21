@@ -1,22 +1,21 @@
 import os
+
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.models import Base
 
-# Database URL - using SQLite
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rag_pipeline.db")
 
-# Create engine with connection pooling for SQLite
+
 engine = create_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {},
     poolclass=StaticPool if "sqlite" in DATABASE_URL else None,
-    echo=False,  # Set to True for SQL query logging
+    echo=False,
 )
 
-# Create session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 

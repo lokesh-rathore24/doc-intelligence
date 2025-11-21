@@ -1,18 +1,7 @@
 from datetime import datetime
-from typing import Optional
-import json
 
-from sqlalchemy import (
-    Column,
-    String,
-    Integer,
-    DateTime,
-    Text,
-    ForeignKey,
-    Index,
-    BLOB,
-    JSON,
-)
+from sqlalchemy import (BLOB, JSON, Column, DateTime, ForeignKey, Index,
+                        Integer, String, Text)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -31,7 +20,9 @@ class Document(Base):
     meta_data = Column(JSON, nullable=True)
 
     # Relationships
-    chunks = relationship("Chunk", back_populates="document", cascade="all, delete-orphan")
+    chunks = relationship(
+        "Chunk", back_populates="document", cascade="all, delete-orphan"
+    )
 
     def __repr__(self):
         return f"<Document(id={self.id}, filename={self.filename})>"
@@ -43,7 +34,12 @@ class Chunk(Base):
     __tablename__ = "chunks"
 
     id = Column(String, primary_key=True)
-    document_id = Column(String, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id = Column(
+        String,
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     text = Column(Text, nullable=False)
     chunk_index = Column(Integer, nullable=False)
     meta_data = Column(JSON, nullable=True)
@@ -51,12 +47,12 @@ class Chunk(Base):
 
     # Relationships
     document = relationship("Document", back_populates="chunks")
-    embedding = relationship("Embedding", back_populates="chunk", uselist=False, cascade="all, delete-orphan")
+    embedding = relationship(
+        "Embedding", back_populates="chunk", uselist=False, cascade="all, delete-orphan"
+    )
 
     # Indexes
-    __table_args__ = (
-        Index("idx_chunk_document_index", "document_id", "chunk_index"),
-    )
+    __table_args__ = (Index("idx_chunk_document_index", "document_id", "chunk_index"),)
 
     def __repr__(self):
         return f"<Chunk(id={self.id}, document_id={self.document_id}, chunk_index={self.chunk_index})>"
@@ -68,9 +64,19 @@ class Embedding(Base):
     __tablename__ = "embeddings"
 
     id = Column(String, primary_key=True)
-    chunk_id = Column(String, ForeignKey("chunks.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
-    embedding_vector = Column(BLOB, nullable=False)  # Serialized numpy array or JSON
-    model_name = Column(String, nullable=False)
+    chunk_id = Column(
+        String,
+        ForeignKey("chunks.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    embedding_vector = Column(
+        BLOB, nullable=False
+    )  # Serialized numpy array - convert to bytes
+    model_name = Column(
+        String, nullable=False
+    )  # e.g. "text-embedding-3-small" model used for embedding
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships
@@ -87,11 +93,18 @@ class Conversation(Base):
 
     id = Column(String, primary_key=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
     meta_data = Column(JSON, nullable=True)
 
     # Relationships
-    messages = relationship("Message", back_populates="conversation", cascade="all, delete-orphan", order_by="Message.created_at")
+    messages = relationship(
+        "Message",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.created_at",
+    )
 
     def __repr__(self):
         return f"<Conversation(id={self.id}, created_at={self.created_at})>"
@@ -103,7 +116,12 @@ class Message(Base):
     __tablename__ = "messages"
 
     id = Column(String, primary_key=True)
-    conversation_id = Column(String, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(
+        String,
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     role = Column(String, nullable=False)  # 'user', 'assistant', or 'system'
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

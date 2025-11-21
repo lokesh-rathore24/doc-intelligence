@@ -1,10 +1,11 @@
-import uuid
 import logging
+import uuid
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional
+
 from sqlalchemy.orm import Session
 
-from app.db.models import Document, Chunk, Conversation, Message
+from app.db.models import Chunk, Conversation, Document, Message
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,9 @@ class DocumentStorageService:
         """
         self.db = db
 
-    def store_document(self, filename: str, file_path: str, chunks: List[Dict], metadata: Dict = None) -> str:
+    def store_document(
+        self, filename: str, file_path: str, chunks: List[Dict], metadata: Dict = None
+    ) -> str:
         """
         Store a document and its chunks in the database.
 
@@ -35,16 +38,16 @@ class DocumentStorageService:
             Document ID
         """
         document_id = str(uuid.uuid4())
-        
+
         document = Document(
             id=document_id,
             filename=filename,
             file_path=file_path,
-            meta_data=metadata or {}
+            meta_data=metadata or {},
         )
-        
+
         self.db.add(document)
-        
+
         # Store chunks
         for idx, chunk_data in enumerate(chunks):
             chunk_id = str(uuid.uuid4())
@@ -53,10 +56,10 @@ class DocumentStorageService:
                 document_id=document_id,
                 text=chunk_data["text"],
                 chunk_index=idx,
-                meta_data=chunk_data.get("metadata", {})
+                meta_data=chunk_data.get("metadata", {}),
             )
             self.db.add(chunk)
-        
+
         try:
             self.db.commit()
             logger.info(f"Stored document {filename} with {len(chunks)} chunks")
@@ -97,7 +100,12 @@ class DocumentStorageService:
         Returns:
             List of Chunk objects
         """
-        return self.db.query(Chunk).filter(Chunk.document_id == document_id).order_by(Chunk.chunk_index).all()
+        return (
+            self.db.query(Chunk)
+            .filter(Chunk.document_id == document_id)
+            .order_by(Chunk.chunk_index)
+            .all()
+        )
 
     def get_chunk(self, chunk_id: str) -> Optional[Chunk]:
         """
@@ -120,11 +128,13 @@ class DocumentStorageService:
             chunk_id: Chunk ID
             embedding: Embedding vector
             model_name: Model name used for embedding
-        
+
         Note: This method is kept for interface compatibility but should be called
         through VectorStore instead.
         """
-        logger.warning("store_embedding should be called through VectorStore, not directly")
+        logger.warning(
+            "store_embedding should be called through VectorStore, not directly"
+        )
 
     def create_conversation(self, metadata: Dict = None) -> str:
         """
@@ -137,12 +147,9 @@ class DocumentStorageService:
             Conversation ID
         """
         conversation_id = str(uuid.uuid4())
-        
-        conversation = Conversation(
-            id=conversation_id,
-            meta_data=metadata or {}
-        )
-        
+
+        conversation = Conversation(id=conversation_id, meta_data=metadata or {})
+
         self.db.add(conversation)
         try:
             self.db.commit()
@@ -163,9 +170,15 @@ class DocumentStorageService:
         Returns:
             Conversation object or None if not found
         """
-        return self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        return (
+            self.db.query(Conversation)
+            .filter(Conversation.id == conversation_id)
+            .first()
+        )
 
-    def add_message(self, conversation_id: str, role: str, content: str, metadata: Dict = None) -> str:
+    def add_message(
+        self, conversation_id: str, role: str, content: str, metadata: Dict = None
+    ) -> str:
         """
         Add a message to a conversation.
 
@@ -179,22 +192,22 @@ class DocumentStorageService:
             Message ID
         """
         message_id = str(uuid.uuid4())
-        
+
         message = Message(
             id=message_id,
             conversation_id=conversation_id,
             role=role,
             content=content,
-            meta_data=metadata or {}
+            meta_data=metadata or {},
         )
-        
+
         self.db.add(message)
-        
+
         # Update conversation's updated_at timestamp
         conversation = self.get_conversation(conversation_id)
         if conversation:
             conversation.updated_at = datetime.utcnow()
-        
+
         try:
             self.db.commit()
             return message_id
@@ -203,7 +216,9 @@ class DocumentStorageService:
             logger.error(f"Error adding message to conversation {conversation_id}: {e}")
             raise
 
-    def get_conversation_messages(self, conversation_id: str, limit: Optional[int] = None) -> List[Message]:
+    def get_conversation_messages(
+        self, conversation_id: str, limit: Optional[int] = None
+    ) -> List[Message]:
         """
         Retrieve messages for a conversation.
 
@@ -214,12 +229,16 @@ class DocumentStorageService:
         Returns:
             List of Message objects ordered by created_at
         """
-        query = self.db.query(Message).filter(Message.conversation_id == conversation_id).order_by(Message.created_at)
-        
+        query = (
+            self.db.query(Message)
+            .filter(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at)
+        )
+
         if limit:
             # Get most recent N messages
             return query.limit(limit).all()
-        
+
         return query.all()
 
     def document_exists(self, filename: str) -> bool:
@@ -232,4 +251,7 @@ class DocumentStorageService:
         Returns:
             True if document exists, False otherwise
         """
-        return self.db.query(Document).filter(Document.filename == filename).first() is not None
+        return (
+            self.db.query(Document).filter(Document.filename == filename).first()
+            is not None
+        )

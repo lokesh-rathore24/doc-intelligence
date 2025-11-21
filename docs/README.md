@@ -180,7 +180,7 @@ User Query → API Endpoint → RAG Service
    ```bash
    OPENAI_API_KEY=your_openai_api_key_here
    ```
-   
+
    Or export it:
    ```bash
    export OPENAI_API_KEY=your_openai_api_key_here
@@ -190,7 +190,7 @@ User Query → API Endpoint → RAG Service
    ```bash
    python -m app.main
    ```
-   
+
    Or using uvicorn directly:
    ```bash
    uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -413,5 +413,3 @@ Potential enhancements:
 - Review logs for detailed error messages
 
 ## License
-
-

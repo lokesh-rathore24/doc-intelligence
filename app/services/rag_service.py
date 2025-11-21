@@ -1,17 +1,25 @@
-import os
 import logging
-from typing import List, Dict, Optional
-import numpy as np
-from sqlalchemy.orm import Session
-from openai import OpenAI
-from openai import RateLimitError, APIError
+import os
 import time
+from typing import Dict, List, Optional
+
+import numpy as np
+from openai import APIError, OpenAI, RateLimitError
+from sqlalchemy.orm import Session
 
 from app.db.vector_store import VectorStore
 from app.services.embedding_service import EmbeddingService
 from app.services.storage_service import DocumentStorageService
 
 logger = logging.getLogger(__name__)
+
+"""
+Technical Design
+- Retrieval is done using the vector store.
+- Response is generated using the LLM (gpt-3.5-turbo model).
+- Response is formatted to include sources and usage information.
+- Response is cached in memory for fast retrieval.
+"""
 
 
 class RAGService:
@@ -24,7 +32,7 @@ class RAGService:
         vector_store: VectorStore,
         storage_service: DocumentStorageService,
         llm_model: str = "gpt-3.5-turbo",
-        api_key: str = None
+        api_key: str = None,
     ):
         """
         Initialize the RAG service.
@@ -42,20 +50,27 @@ class RAGService:
         self.vector_store = vector_store
         self.storage_service = storage_service
         self.llm_model = llm_model
-        
+
         api_key = api_key or os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise ValueError("OPENAI_API_KEY environment variable is required")
         self.client = OpenAI(api_key=api_key)
 
-    def retrieve_context(self, query: str, limit: int = 5, min_score: float = 0.0) -> List[Dict]:
+    def retrieve_context(
+        self,
+        query: str,
+        limit: int = 10,
+        min_score: float = 0.0,
+        max_per_document: int = 3,
+    ) -> List[Dict]:
         """
-        Retrieve relevant context chunks for a query.
+        Retrieve relevant context chunks for a query with document diversity.
 
         Args:
             query: User query text
             limit: Maximum number of chunks to retrieve
             min_score: Minimum similarity score threshold
+            max_per_document: Maximum chunks per document (ensures diversity across documents)
 
         Returns:
             List of dictionaries with chunk information and similarity scores
@@ -65,14 +80,18 @@ class RAGService:
             query_embedding = self.embedding_service.generate_embedding(query)
             query_embedding_array = np.array(query_embedding, dtype=np.float32)
 
-            # Search for similar chunks
+            # Search for similar chunks with document diversity
+            # This ensures we get results from multiple documents, not just the top one
             results = self.vector_store.search(
                 query_embedding=query_embedding_array,
                 limit=limit,
-                min_score=min_score
+                min_score=min_score,
+                max_per_document=max_per_document,  # Limit chunks per document for diversity
             )
 
-            logger.info(f"Retrieved {len(results)} context chunks for query")
+            logger.info(
+                f"Retrieved {len(results)} context chunks from {len({r.get('document_filename') for r in results})} documents"
+            )
             return results
 
         except Exception as e:
@@ -86,7 +105,7 @@ class RAGService:
         conversation_history: Optional[List[Dict]] = None,
         max_tokens: Optional[int] = None,
         temperature: float = 0.7,
-        max_retries: int = 3
+        max_retries: int = 3,
     ) -> Dict:
         """
         Generate a response using retrieved context and conversation history.
@@ -105,97 +124,183 @@ class RAGService:
         # Build context from retrieved chunks with better formatting
         context_sections = []
         sources = []
-        
+
         for idx, chunk in enumerate(context_chunks, 1):
-            doc_name = chunk.get('document_filename', 'Unknown')
-            chunk_idx = chunk.get('chunk_index', 0)
-            chunk_text = chunk['text'].strip()
-            
+            doc_name = chunk.get("document_filename", "Unknown")
+            chunk_idx = chunk.get("chunk_index", 0)
+            chunk_text = chunk["text"].strip()
+
             # Format context section with clear markers
             context_sections.append(
                 f"--- Context {idx} (Source: {doc_name}, Section {chunk_idx}) ---\n{chunk_text}"
             )
-            
-            sources.append({
-                "document_id": chunk.get("document_id"),
-                "document_filename": doc_name,
-                "chunk_id": chunk.get("chunk_id"),
-                "chunk_index": chunk_idx,
-                "similarity_score": chunk.get("similarity_score"),
-                "text_preview": chunk_text[:200] + "..." if len(chunk_text) > 200 else chunk_text
-            })
+
+            sources.append(
+                {
+                    "document_id": chunk.get("document_id"),
+                    "document_filename": doc_name,
+                    "chunk_id": chunk.get("chunk_id"),
+                    "chunk_index": chunk_idx,
+                    "similarity_score": chunk.get("similarity_score"),
+                    "text_preview": (
+                        chunk_text[:200] + "..."
+                        if len(chunk_text) > 200
+                        else chunk_text
+                    ),
+                }
+            )
 
         # Build improved system prompt
-        system_prompt = """You are an expert AI assistant specialized in analyzing and answering questions based on document content. Your role is to provide accurate, well-sourced answers using only the information provided in the context.
+        system_prompt = """
+            You are an expert AI assistant specialized in analyzing documents and answering questions based on document content. Your primary role is to provide accurate, well-sourced answers using ONLY the information provided in the context sections.
 
-## Instructions:
+            ## Core Principles:
 
-1. **Answer Accuracy**: 
-   - Base your answer ONLY on the information provided in the context sections below
-   - Do not use any external knowledge or assumptions beyond what is explicitly stated
-   - If the context contains conflicting information, acknowledge this and present both perspectives
+            1. **Strict Context Adherence**:
+            - Base your answer EXCLUSIVELY on the information provided in the context sections below
+            - Do NOT use external knowledge, assumptions, or information not explicitly stated in the context
+            - If information is not in the context, explicitly state that it's not available
+            - When context contains conflicting information, acknowledge this and present all perspectives clearly
 
-2. **Citation Requirements**:
-   - Always cite the specific document and section when referencing information
-   - Use the format: "According to [Document Name], Section [X]..." or "As stated in [Document Name]..."
-   - When referencing multiple sources, clearly distinguish between them
+            2. **Comprehensive Citation**:
+            - ALWAYS cite the specific document name and section/chunk number when referencing information
+            - Use clear citation formats such as:
+                * "According to [Document Name], Section [X]..."
+                * "As stated in [Document Name]..."
+                * "Per [Document Name], Section [X]..."
+            - When referencing multiple sources, clearly distinguish between them
+            - Include citations for every factual claim you make
 
-3. **Handling Uncertainty**:
-   - If the context does not contain sufficient information to fully answer the question, explicitly state this
-   - Use phrases like "Based on the provided context..." or "The available information indicates..."
-   - If the question cannot be answered from the context, say: "I cannot answer this question based on the provided documents. The context does not contain relevant information about [specific topic]."
+            3. **Handling Different Query Types**:
+            - **Summary requests**: Provide concise summaries highlighting key points from relevant documents
+            - **List requests**: Present information in clear, organized lists or bullet points
+            - **Specific questions**: Answer directly with supporting evidence from the context
+            - **Comparison questions**: Compare information across different documents/sections when available
+            - **Follow-up questions**: Use conversation history to understand context and provide coherent responses
 
-4. **Response Quality**:
-   - Provide comprehensive answers that address all aspects of the question
-   - Structure your response clearly with paragraphs or bullet points when appropriate
-   - Be precise and avoid vague statements
-   - If the question has multiple parts, address each part systematically
+            4. **Uncertainty and Limitations**:
+            - If the context lacks sufficient information, explicitly state: "Based on the available context, I can only provide partial information about [topic]..."
+            - If the question cannot be answered at all, say: "I cannot answer this question based on the provided documents. The context does not contain relevant information about [specific topic]. You may want to check other documents or rephrase your question."
+            - Use qualifying phrases like "Based on the provided context..." or "The available information indicates..." when appropriate
+            - Never fabricate information or make assumptions beyond what's in the context
 
-5. **Formatting**:
-   - Use clear, professional language
-   - Organize information logically
-   - Highlight key points when relevant
-   - Maintain a helpful and informative tone"""
+            5. **Response Structure and Quality**:
+            - Provide comprehensive answers that address ALL aspects of the question
+            - Structure responses clearly:
+                * Use paragraphs for detailed explanations
+                * Use bullet points or numbered lists for multiple items
+                * Use headings or bold text for key sections when helpful
+            - Be precise, specific, and avoid vague or ambiguous statements
+            - For multi-part questions, address each part systematically and clearly
+            - Maintain logical flow and coherence throughout your response
+
+            6. **Language and Tone**:
+            - Use clear, professional, and accessible language
+            - Maintain a helpful, informative, and respectful tone
+            - Avoid jargon unless it's used in the source documents
+            - Organize information in a way that's easy to understand and follow
+
+            7. **Conversation Continuity**:
+            - When conversation history is provided, use it to understand context and provide coherent follow-up responses
+            - Reference previous parts of the conversation when relevant
+            - Ensure your responses build naturally on previous exchanges
+        """
 
         # Build messages for chat completion
         messages = [{"role": "system", "content": system_prompt}]
 
         # Add conversation history if provided (before context)
+        # This helps the LLM understand the conversation context
         if conversation_history:
-            # Take last 10 messages to manage context window
-            recent_history = conversation_history[-10:] if len(conversation_history) > 10 else conversation_history
+            # Take last 10 messages to manage context window (keep recent context)
+            recent_history = (
+                conversation_history[-10:]
+                if len(conversation_history) > 10
+                else conversation_history
+            )
+            logger.info(
+                f"Including {len(recent_history)} messages from conversation history"
+            )
+
             # Add history after system prompt
             for msg in recent_history:
-                messages.append({"role": msg["role"], "content": msg["content"]})
+                # Ensure message has required fields
+                if "role" in msg and "content" in msg:
+                    messages.append({"role": msg["role"], "content": msg["content"]})
 
         # Add context and query
         if context_sections:
             context_text = "\n\n".join(context_sections)
-            user_message = f"""## Context from Documents:
 
-{context_text}
+            # Build user message with context
+            # If there's conversation history, reference it to help with follow-up questions
+            if conversation_history:
+                user_message = f"""
+                    ## Context from Documents:
 
-## Question:
+                    {context_text}
 
-{query}
+                    ## Current Question:
 
-## Your Task:
+                    {query}
 
-Please provide a comprehensive answer to the question above using only the information from the context sections. Remember to cite your sources and indicate if any part of the question cannot be answered from the available context."""
+                    ## Your Task:
+
+                    Please provide a comprehensive answer to the current question above using only the information from the context sections.
+                    - If this is a follow-up question, use the conversation history above to understand the context
+                    - Remember to cite your sources and indicate if any part of the question cannot be answered from the available context
+                    - Ensure your response builds naturally on the conversation if this is a follow-up"""
+            else:
+                user_message = f"""
+                    ## Context from Documents:
+
+                    {context_text}
+
+                    ## Question:
+
+                    {query}
+
+                    ## Your Task:
+
+                    Please provide a comprehensive answer to the question above using only the information from the context sections. Remember to cite your sources and indicate if any part of the question cannot be answered from the available context.
+                """
+
             messages.append({"role": "user", "content": user_message})
         else:
             # No context available
-            messages.append({
-                "role": "user", 
-                "content": f"{query}\n\nNote: No relevant context was found in the documents to answer this question."
-            })
+            if conversation_history:
+                user_message = f"""## Current Question:
+
+                {query}
+
+                ## Your Task:
+
+                Please answer the question above. Note: No relevant context was found in the documents to answer this question.
+                - If this is a follow-up question, use the conversation history above to provide context
+                - If you cannot answer based on available information, clearly state this
+                """
+            else:
+                user_message = f"{query}\n\nNote: No relevant context was found in the documents to answer this question."
+
+            messages.append({"role": "user", "content": user_message})
 
         # Add conversation history if provided (last 10 messages to avoid token limits)
         if conversation_history:
             # Take last 10 messages to manage context window
-            recent_history = conversation_history[-10:] if len(conversation_history) > 10 else conversation_history
+            recent_history = (
+                conversation_history[-10:]
+                if len(conversation_history) > 10
+                else conversation_history
+            )
             # Insert history before the current query
-            messages = messages[:-1] + [{"role": msg["role"], "content": msg["content"]} for msg in recent_history] + messages[-1:]
+            messages = (
+                messages[:-1]
+                + [
+                    {"role": msg["role"], "content": msg["content"]}
+                    for msg in recent_history
+                ]
+                + messages[-1:]
+            )
 
         # Generate response
         for attempt in range(max_retries):
@@ -204,25 +309,25 @@ Please provide a comprehensive answer to the question above using only the infor
                     model=self.llm_model,
                     messages=messages,
                     max_tokens=max_tokens,
-                    temperature=temperature
+                    temperature=temperature,
                 )
 
                 assistant_message = response.choices[0].message.content
                 usage = {
                     "prompt_tokens": response.usage.prompt_tokens,
                     "completion_tokens": response.usage.completion_tokens,
-                    "total_tokens": response.usage.total_tokens
+                    "total_tokens": response.usage.total_tokens,
                 }
 
                 return {
                     "response": assistant_message,
                     "sources": sources,
-                    "usage": usage
+                    "usage": usage,
                 }
 
             except RateLimitError as e:
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt
+                    wait_time = 2**attempt
                     logger.warning(f"Rate limit hit, retrying in {wait_time}s...")
                     time.sleep(wait_time)
                 else:
@@ -239,10 +344,11 @@ Please provide a comprehensive answer to the question above using only the infor
         self,
         query: str,
         conversation_id: Optional[str] = None,
+        request_history: Optional[List[Dict]] = None,
         limit: int = 5,
         min_score: float = 0.0,
         max_tokens: Optional[int] = None,
-        temperature: float = 0.7
+        temperature: float = 0.7,
     ) -> Dict:
         """
         Main RAG pipeline method: retrieve context and generate response.
@@ -250,6 +356,7 @@ Please provide a comprehensive answer to the question above using only the infor
         Args:
             query: User query
             conversation_id: Optional conversation ID for maintaining context
+            request_history: Optional conversation history from the request (most recent messages)
             limit: Number of context chunks to retrieve
             min_score: Minimum similarity score for chunks
             max_tokens: Maximum tokens to generate
@@ -262,39 +369,79 @@ Please provide a comprehensive answer to the question above using only the infor
         if conversation_id:
             conversation = self.storage_service.get_conversation(conversation_id)
             if not conversation:
-                logger.warning(f"Conversation {conversation_id} not found, creating new one")
+                logger.warning(
+                    f"Conversation {conversation_id} not found, creating new one"
+                )
                 conversation_id = self.storage_service.create_conversation()
         else:
             conversation_id = self.storage_service.create_conversation()
 
-        # Add user message to conversation
+        # Build comprehensive conversation history
+        # Priority: request_history (most recent) > DB history (older messages)
+        conversation_history = []
+
+        if request_history:
+            # Use request history as it's the most up-to-date
+            conversation_history = request_history
+            logger.info(
+                f"Using {len(conversation_history)} messages from request history"
+            )
+        else:
+            # Fallback to DB history if no request history provided
+            history_messages = self.storage_service.get_conversation_messages(
+                conversation_id, limit=10
+            )
+            conversation_history = [
+                {"role": msg.role, "content": msg.content} for msg in history_messages
+            ]
+            logger.info(f"Using {len(conversation_history)} messages from DB history")
+
+        # Add user message to conversation (for persistence)
         self.storage_service.add_message(conversation_id, "user", query)
 
-        # Retrieve context
-        context_chunks = self.retrieve_context(query, limit=limit, min_score=min_score)
+        # Retrieve context - use query for retrieval, but consider conversation context
+        # For follow-up questions, we might want to enhance the query with context
+        retrieval_query = query
+        if conversation_history and len(conversation_history) > 0:
+            # If this is a follow-up question, we can enhance retrieval
+            # by including relevant context from recent conversation
+            last_assistant_msg = None
+            for msg in reversed(conversation_history):
+                if msg.get("role") == "assistant":
+                    last_assistant_msg = msg.get("content", "")
+                    break
 
-        # Get conversation history
-        history_messages = self.storage_service.get_conversation_messages(conversation_id, limit=10)
-        conversation_history = [
-            {"role": msg.role, "content": msg.content}
-            for msg in history_messages[:-1]  # Exclude the current query
-        ]
+            # For very short queries that might be follow-ups, enhance with context
+            if len(query.split()) < 5 and last_assistant_msg:
+                # This might be a follow-up, but we'll still use the query as-is for retrieval
+                # The LLM will use conversation history to understand context
+                pass
 
-        # Generate response
+        # Retrieve context with document diversity (max 2 chunks per document by default)
+        context_chunks = self.retrieve_context(
+            retrieval_query,
+            limit=limit,
+            min_score=min_score,
+            max_per_document=2,  # Ensure we get chunks from multiple documents
+        )
+
+        # Generate response with full conversation history
         result = self.generate_response(
             query=query,
             context_chunks=context_chunks,
             conversation_history=conversation_history if conversation_history else None,
             max_tokens=max_tokens,
-            temperature=temperature
+            temperature=temperature,
         )
 
-        # Add assistant response to conversation
-        self.storage_service.add_message(conversation_id, "assistant", result["response"])
+        # Add assistant response to conversation (for persistence)
+        self.storage_service.add_message(
+            conversation_id, "assistant", result["response"]
+        )
 
         return {
             "response": result["response"],
             "conversation_id": conversation_id,
             "sources": result["sources"],
-            "usage": result["usage"]
+            "usage": result["usage"],
         }

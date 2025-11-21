@@ -1,12 +1,19 @@
-import os
 import logging
-from typing import List
+import os
 import time
+from typing import List
 
-from openai import OpenAI
-from openai import RateLimitError, APIError
+from openai import APIError, OpenAI, RateLimitError
 
 logger = logging.getLogger(__name__)
+
+
+"""
+Technical Design
+- Embeddings are generated using the OpenAI API (text-embedding-3-small model).
+- Embeddings are cached in memory for fast retrieval.
+- Embeddings are stored in the database (sqlite3) as BLOB (pickled numpy arrays).
+"""
 
 
 class EmbeddingService:
@@ -47,13 +54,12 @@ class EmbeddingService:
         for attempt in range(max_retries):
             try:
                 response = self.client.embeddings.create(
-                    model=self.model,
-                    input=text.strip()
+                    model=self.model, input=text.strip()
                 )
                 return response.data[0].embedding
             except RateLimitError as e:
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # Exponential backoff
+                    wait_time = 2**attempt  # Exponential backoff
                     logger.warning(f"Rate limit hit, retrying in {wait_time}s...")
                     time.sleep(wait_time)
                 else:
@@ -66,7 +72,9 @@ class EmbeddingService:
                 logger.error(f"Unexpected error generating embedding: {e}")
                 raise
 
-    def generate_embeddings_batch(self, texts: List[str], max_retries: int = 3) -> List[List[float]]:
+    def generate_embeddings_batch(
+        self, texts: List[str], max_retries: int = 3
+    ) -> List[List[float]]:
         """
         Generate embeddings for multiple texts in batch.
 
@@ -92,15 +100,14 @@ class EmbeddingService:
         for attempt in range(max_retries):
             try:
                 response = self.client.embeddings.create(
-                    model=self.model,
-                    input=valid_texts
+                    model=self.model, input=valid_texts
                 )
                 # Return embeddings in the same order as input
                 embeddings_dict = {item.index: item.embedding for item in response.data}
                 return [embeddings_dict[i] for i in range(len(valid_texts))]
             except RateLimitError as e:
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # Exponential backoff
+                    wait_time = 2**attempt  # Exponential backoff
                     logger.warning(f"Rate limit hit, retrying in {wait_time}s...")
                     time.sleep(wait_time)
                 else:
