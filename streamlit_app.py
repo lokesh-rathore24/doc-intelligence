@@ -11,6 +11,7 @@ import streamlit as st
 import requests
 import json
 from typing import Optional
+from datetime import datetime
 
 # Page configuration
 st.set_page_config(
@@ -90,6 +91,18 @@ def get_conversation_history(conversation_id: str):
         return None
 
 
+def list_conversations():
+    """List all conversations from API."""
+    url = f"{API_BASE_URL}/api/v1/conversations"
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"Error fetching conversations: {str(e)}")
+        return None
+
+
 def list_documents():
     """List all documents in the knowledge base."""
     url = f"{API_BASE_URL}/api/v1/documents"
@@ -133,31 +146,108 @@ with st.sidebar:
     
     st.divider()
     
-    st.header("💬 Conversation")
+    st.header("💬 Conversations")
     
-    if st.session_state.conversation_id:
-        st.success(f"Active Conversation\n`{st.session_state.conversation_id[:8]}...`")
+    # Load conversations (cache in session state to avoid reloading)
+    if "all_conversations" not in st.session_state or st.button("🔄 Refresh Conversations"):
+        with st.spinner("Loading conversations..."):
+            conversations_data = list_conversations()
+            if conversations_data:
+                st.session_state.all_conversations = conversations_data.get("conversations", [])
+            else:
+                st.session_state.all_conversations = []
+    
+    conversations = st.session_state.get("all_conversations", [])
+    
+    if conversations:
+        st.success(f"Found {len(conversations)} conversation(s)")
         
-        if st.button("🔄 Refresh History"):
-            with st.spinner("Loading conversation history..."):
-                history = get_conversation_history(st.session_state.conversation_id)
-                if history:
-                    st.session_state.conversation_history = [
-                        {
-                            "role": msg["role"],
-                            "content": msg["content"]
-                        }
-                        for msg in history.get("messages", [])
-                    ]
-                    st.rerun()
+        # Format conversation options with better display
+        def format_conversation_option(idx):
+            if idx == 0:
+                return "🆕 New Conversation"
+            conv = conversations[idx - 1]
+            preview = conv.get('preview', 'No messages')[:40]
+            updated = conv.get('updated_at', '')
+            if updated:
+                try:
+                    if isinstance(updated, str):
+                        updated_dt = datetime.fromisoformat(updated.replace('Z', '+00:00'))
+                    else:
+                        updated_dt = updated
+                    updated_str = updated_dt.strftime("%m/%d %H:%M")
+                except:
+                    updated_str = str(updated)[:10]
+            else:
+                updated_str = "N/A"
+            return f"💬 {conv['conversation_id'][:8]}... | {updated_str} | {preview}"
         
-        if st.button("🆕 New Conversation"):
-            st.session_state.conversation_id = None
-            st.session_state.messages = []
-            st.session_state.conversation_history = []
-            st.rerun()
+        # Find current conversation index
+        current_idx = 0
+        if st.session_state.conversation_id:
+            for idx, conv in enumerate(conversations):
+                if conv["conversation_id"] == st.session_state.conversation_id:
+                    current_idx = idx + 1
+                    break
+        
+        # Conversation selector
+        selected_conv = st.selectbox(
+            "Select Conversation",
+            options=range(len(conversations) + 1),
+            format_func=format_conversation_option,
+            index=current_idx,
+            key="conversation_selector"
+        )
+        
+        # Handle conversation selection
+        if selected_conv == 0:  # New Conversation
+            if st.session_state.conversation_id:
+                st.session_state.conversation_id = None
+                st.session_state.messages = []
+                st.session_state.conversation_history = []
+                st.rerun()
+        else:
+            selected_conversation = conversations[selected_conv - 1]
+            selected_conv_id = selected_conversation["conversation_id"]
+            
+            # If different conversation selected, load it
+            if st.session_state.conversation_id != selected_conv_id:
+                st.session_state.conversation_id = selected_conv_id
+                with st.spinner("Loading conversation history..."):
+                    history = get_conversation_history(selected_conv_id)
+                    if history:
+                        # Update conversation history
+                        st.session_state.conversation_history = [
+                            {
+                                "role": msg["role"],
+                                "content": msg["content"]
+                            }
+                            for msg in history.get("messages", [])
+                        ]
+                        # Update messages for display
+                        st.session_state.messages = [
+                            {
+                                "role": msg["role"],
+                                "content": msg["content"]
+                            }
+                            for msg in history.get("messages", [])
+                        ]
+                        st.rerun()
+        
+        # Show active conversation info
+        if st.session_state.conversation_id:
+            current_conv = next(
+                (c for c in conversations if c["conversation_id"] == st.session_state.conversation_id),
+                None
+            )
+            if current_conv:
+                with st.expander("📋 Active Conversation Details", expanded=False):
+                    st.write(f"**ID:** `{current_conv['conversation_id']}`")
+                    st.write(f"**Created:** {current_conv.get('created_at', 'N/A')}")
+                    st.write(f"**Updated:** {current_conv.get('updated_at', 'N/A')}")
+                    st.write(f"**Messages:** {current_conv.get('message_count', 0)}")
     else:
-        st.info("No active conversation. Start chatting to create one!")
+        st.info("No conversations yet. Start chatting to create one!")
     
     st.divider()
     

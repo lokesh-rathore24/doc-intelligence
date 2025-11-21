@@ -6,7 +6,9 @@ from typing import Dict, List, Optional
 import numpy as np
 from openai import APIError, OpenAI, RateLimitError
 
+from app.api.models import ChatRequest
 from app.db.vector_store import VectorStore
+from app.services.conversation_service import ConversationService
 from app.services.embedding_service import EmbeddingService
 from app.services.storage_service import DocumentStorageService
 
@@ -29,6 +31,7 @@ class RAGService:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         storage_service: DocumentStorageService,
+        conversation_service: ConversationService,
         llm_model: str = "gpt-3.5-turbo",
         api_key: str = None,
     ):
@@ -38,13 +41,15 @@ class RAGService:
         Args:
             embedding_service: Service for generating embeddings
             vector_store: Vector store for similarity search
-            storage_service: Service for storing/retrieving documents and conversations
+            storage_service: Service for storing/retrieving documents
+            conversation_service: Service for managing conversations and messages
             llm_model: OpenAI model to use for chat completion
             api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
         """
         self.embedding_service = embedding_service
         self.vector_store = vector_store
         self.storage_service = storage_service
+        self.conversation_service = conversation_service
         self.llm_model = llm_model
 
         api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -363,14 +368,14 @@ class RAGService:
         """
         # Create or get conversation
         if conversation_id:
-            conversation = await self.storage_service.get_conversation(conversation_id)
+            conversation = await self.conversation_service.get_conversation(conversation_id)
             if not conversation:
                 logger.warning(
                     f"Conversation {conversation_id} not found, creating new one"
                 )
-                conversation_id = await self.storage_service.create_conversation()
+                conversation_id = await self.conversation_service.create_conversation()
         else:
-            conversation_id = await self.storage_service.create_conversation()
+            conversation_id = await self.conversation_service.create_conversation()
 
         # Build comprehensive conversation history
         # Priority: request_history (most recent) > DB history (older messages)
@@ -384,7 +389,7 @@ class RAGService:
             )
         else:
             # Fallback to DB history if no request history provided
-            history_messages = await self.storage_service.get_conversation_messages(
+            history_messages = await self.conversation_service.get_conversation_messages(
                 conversation_id, limit=10
             )
             conversation_history = [
@@ -393,7 +398,7 @@ class RAGService:
             logger.info(f"Using {len(conversation_history)} messages from DB history")
 
         # Add user message to conversation (for persistence)
-        await self.storage_service.add_message(conversation_id, "user", query)
+        await self.conversation_service.add_message(conversation_id, "user", query)
 
         # Retrieve context - use query for retrieval, but consider conversation context
         # For follow-up questions, we might want to enhance the query with context
@@ -431,7 +436,7 @@ class RAGService:
         )
 
         # Add assistant response to conversation (for persistence)
-        await self.storage_service.add_message(
+        await self.conversation_service.add_message(
             conversation_id, "assistant", result["response"]
         )
 
@@ -441,3 +446,47 @@ class RAGService:
             "sources": result["sources"],
             "usage": result["usage"],
         }
+
+    async def process_chat_request(self, request: ChatRequest) -> Dict:
+        """
+        Process a chat request by extracting user messages, validating, and preparing conversation history.
+
+        Args:
+            request: ChatRequest object containing messages and parameters
+
+        Returns:
+            Dictionary with response, conversation_id, sources, and usage
+
+        Raises:
+            ValueError: If no user messages are found in the request
+        """
+        # Extract user messages from request
+        user_messages = [msg for msg in request.messages if msg.role == "user"]
+        if not user_messages:
+            raise ValueError("At least one user message is required")
+
+        # Extract query from last user message
+        query = user_messages[-1].content
+
+        # Prepare conversation history from request messages (excluding the last user message)
+        # This ensures we use the most up-to-date conversation context
+        request_history = []
+        if len(request.messages) > 1:
+            # Get all messages except the last one (which is the current query)
+            request_history = [
+                {"role": msg.role, "content": msg.content}
+                for msg in request.messages[:-1]
+            ]
+
+        # Call the chat method with processed parameters
+        result = await self.chat(
+            query=query,
+            conversation_id=request.conversation_id,
+            request_history=request_history,
+            limit=5,
+            min_score=0.0,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+        )
+
+        return result

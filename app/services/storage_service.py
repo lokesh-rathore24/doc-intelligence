@@ -1,11 +1,10 @@
 import logging
 import uuid
-from datetime import datetime
 from typing import Dict, List, Optional
 
 from sqlalchemy import select
 
-from app.db.models import Chunk, Conversation, Document, Message
+from app.db.models import Chunk, Document
 from app.db.session import session, transactional
 
 logger = logging.getLogger(__name__)
@@ -137,100 +136,6 @@ class DocumentStorageService:
             "store_embedding should be called through VectorStore, not directly"
         )
 
-    @transactional
-    async def create_conversation(self, metadata: Dict = None) -> str:
-        """
-        Create a new conversation.
-
-        Args:
-            metadata: Optional conversation metadata
-
-        Returns:
-            Conversation ID
-        """
-        conversation_id = str(uuid.uuid4())
-
-        conversation = Conversation(id=conversation_id, meta_data=metadata or {})
-
-        session.add(conversation)
-        logger.info(f"Created conversation {conversation_id}")
-        return conversation_id
-
-    async def get_conversation(self, conversation_id: str) -> Optional[Conversation]:
-        """
-        Get a conversation by ID.
-
-        Args:
-            conversation_id: Conversation ID
-
-        Returns:
-            Conversation object or None if not found
-        """
-        result = await session.execute(
-            select(Conversation).filter(Conversation.id == conversation_id)
-        )
-        return result.scalar_one_or_none()
-
-    @transactional
-    async def add_message(
-        self, conversation_id: str, role: str, content: str, metadata: Dict = None
-    ) -> str:
-        """
-        Add a message to a conversation.
-
-        Args:
-            conversation_id: Conversation ID
-            role: Message role ('user', 'assistant', or 'system')
-            content: Message content
-            metadata: Optional message metadata
-
-        Returns:
-            Message ID
-        """
-        message_id = str(uuid.uuid4())
-
-        message = Message(
-            id=message_id,
-            conversation_id=conversation_id,
-            role=role,
-            content=content,
-            meta_data=metadata or {},
-        )
-
-        session.add(message)
-
-        # Update conversation's updated_at timestamp
-        conversation = await self.get_conversation(conversation_id)
-        if conversation:
-            conversation.updated_at = datetime.utcnow()
-
-        return message_id
-
-    async def get_conversation_messages(
-        self, conversation_id: str, limit: Optional[int] = None
-    ) -> List[Message]:
-        """
-        Retrieve messages for a conversation.
-
-        Args:
-            conversation_id: Conversation ID
-            limit: Optional limit on number of messages (returns most recent)
-
-        Returns:
-            List of Message objects ordered by created_at
-        """
-        query = (
-            select(Message)
-            .filter(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at)
-        )
-
-        if limit:
-            query = query.limit(limit)
-
-        result = await session.execute(query)
-        return list(result.scalars().all())
-
     async def document_exists(self, filename: str) -> bool:
         """
         Check if a document with the given filename already exists.
@@ -245,3 +150,54 @@ class DocumentStorageService:
             select(Document).filter(Document.filename == filename)
         )
         return result.scalar_one_or_none() is not None
+
+    async def get_documents_list(self) -> Dict:
+        """
+        Get all documents formatted for API response.
+
+        Returns:
+            Dictionary with total count and list of formatted documents
+        """
+        documents = await self.get_all_documents()
+
+        return {
+            "total": len(documents),
+            "documents": [
+                {
+                    "id": doc.id,
+                    "filename": doc.filename,
+                    "file_path": doc.file_path,
+                    "uploaded_at": doc.uploaded_at,
+                    "metadata": doc.meta_data or {},
+                }
+                for doc in documents
+            ],
+        }
+
+    async def get_document_details(self, document_id: str) -> Dict:
+        """
+        Get document details formatted for API response.
+
+        Args:
+            document_id: Document ID
+
+        Returns:
+            Dictionary with document metadata and chunk count
+
+        Raises:
+            ValueError: If document not found
+        """
+        document = await self.get_document(document_id)
+        if not document:
+            raise ValueError(f"Document {document_id} not found")
+
+        chunks = await self.get_chunks_by_document(document_id)
+
+        return {
+            "id": document.id,
+            "filename": document.filename,
+            "file_path": document.file_path,
+            "uploaded_at": document.uploaded_at,
+            "metadata": document.meta_data or {},
+            "chunk_count": len(chunks),
+        }

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
 
 # NOTE: These are example models. You can change them as you see fit.
 
@@ -12,11 +12,6 @@ class ChatMessage(BaseModel):
     role: str = Field(..., description="Role of the message sender (user or assistant)")
     content: str = Field(..., description="Content of the message")
 
-    @validator("role")
-    def validate_role(cls, v):
-        if v not in ["user", "assistant", "system"]:
-            raise ValueError("Role must be 'user', 'assistant', or 'system'")
-        return v
 
 
 class ChatRequest(BaseModel):

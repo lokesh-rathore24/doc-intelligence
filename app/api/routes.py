@@ -1,19 +1,18 @@
 import logging
 
-import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.dependencies import (
-    get_embedding_service,
+    get_conversation_service,
     get_rag_service,
+    get_search_service,
     get_storage_service,
-    get_vector_store,
 )
 from app.api.models import (ChatMessage, ChatRequest, ChatResponse,
-                            DocumentChunk, SearchRequest, SearchResponse)
-from app.db.vector_store import VectorStore
-from app.services.embedding_service import EmbeddingService
+                            SearchRequest, SearchResponse)
+from app.services.conversation_service import ConversationService
 from app.services.rag_service import RAGService
+from app.services.search_service import SearchService
 from app.services.storage_service import DocumentStorageService
 
 logger = logging.getLogger(__name__)
@@ -32,36 +31,7 @@ async def chat(
     Supports conversation history by providing a conversation_id.
     """
     try:
-        user_messages = [msg for msg in request.messages if msg.role == "user"]
-        if not user_messages:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one user message is required",
-            )
-
-        query = user_messages[-1].content
-
-        conversation_id = request.conversation_id
-
-        # Prepare conversation history from request messages (excluding the last user message)
-        # This ensures we use the most up-to-date conversation context
-        request_history = []
-        if len(request.messages) > 1:
-            # Get all messages except the last one (which is the current query)
-            request_history = [
-                {"role": msg.role, "content": msg.content}
-                for msg in request.messages[:-1]
-            ]
-
-        result = await rag_service.chat(
-            query=query,
-            conversation_id=conversation_id,
-            request_history=request_history,
-            limit=5,
-            min_score=0.0,
-            max_tokens=request.max_tokens,
-            temperature=request.temperature,
-        )
+        result = await rag_service.process_chat_request(request)
 
         response_message = ChatMessage(role="assistant", content=result["response"])
 
@@ -83,41 +53,41 @@ async def chat(
         )
 
 
+@router.get("/conversations", status_code=status.HTTP_200_OK)
+async def list_conversations(
+    conversation_service: ConversationService = Depends(get_conversation_service),
+):
+    """
+    List all conversations, ordered by most recently updated.
+    """
+    try:
+        return await conversation_service.get_conversations_list()
+
+    except Exception as e:
+        logger.error(f"Error listing conversations: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Internal server error: {str(e)}",
+        )
+
+
 @router.get("/conversations/{conversation_id}", status_code=status.HTTP_200_OK)
 async def get_conversation(
     conversation_id: str,
-    storage_service: DocumentStorageService = Depends(get_storage_service),
+    conversation_service: ConversationService = Depends(get_conversation_service),
 ):
     """
     Get conversation history by conversation ID.
     """
     try:
-        conversation = await storage_service.get_conversation(conversation_id)
-        if not conversation:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Conversation {conversation_id} not found",
-            )
+        return await conversation_service.get_conversation_details(conversation_id)
 
-        messages = await storage_service.get_conversation_messages(conversation_id)
-
-        return {
-            "conversation_id": conversation_id,
-            "created_at": conversation.created_at,
-            "updated_at": conversation.updated_at,
-            "messages": [
-                {
-                    "id": msg.id,
-                    "role": msg.role,
-                    "content": msg.content,
-                    "created_at": msg.created_at,
-                }
-                for msg in messages
-            ],
-        }
-
-    except HTTPException:
-        raise
+    except ValueError as e:
+        logger.error(f"Conversation not found: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
     except Exception as e:
         logger.error(
             f"Error getting conversation {conversation_id}: {e}", exc_info=True
@@ -136,21 +106,7 @@ async def list_documents(
     List all documents in the knowledge base.
     """
     try:
-        documents = await storage_service.get_all_documents()
-
-        return {
-            "total": len(documents),
-            "documents": [
-                {
-                    "id": doc.id,
-                    "filename": doc.filename,
-                    "file_path": doc.file_path,
-                    "uploaded_at": doc.uploaded_at,
-                    "metadata": doc.meta_data or {},
-                }
-                for doc in documents
-            ],
-        }
+        return await storage_service.get_documents_list()
 
     except Exception as e:
         logger.error(f"Error listing documents: {e}", exc_info=True)
@@ -169,26 +125,14 @@ async def get_document(
     Get document details by document ID.
     """
     try:
-        document = await storage_service.get_document(document_id)
-        if not document:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Document {document_id} not found",
-            )
+        return await storage_service.get_document_details(document_id)
 
-        chunks = await storage_service.get_chunks_by_document(document_id)
-
-        return {
-            "id": document.id,
-            "filename": document.filename,
-            "file_path": document.file_path,
-            "uploaded_at": document.uploaded_at,
-            "metadata": document.meta_data or {},
-            "chunk_count": len(chunks),
-        }
-
-    except HTTPException:
-        raise
+    except ValueError as e:
+        logger.error(f"Document not found: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
     except Exception as e:
         logger.error(f"Error getting document {document_id}: {e}", exc_info=True)
         raise HTTPException(
@@ -200,46 +144,18 @@ async def get_document(
 @router.post("/search", response_model=SearchResponse, status_code=status.HTTP_200_OK)
 async def search(
     request: SearchRequest,
-    embedding_service: EmbeddingService = Depends(get_embedding_service),
-    vector_store: VectorStore = Depends(get_vector_store),
+    search_service: SearchService = Depends(get_search_service),
 ):
     """
     Vector search endpoint for finding similar document chunks.
     Useful for testing and debugging the retrieval system.
     """
     try:
-        # Generate query embedding
-        query_embedding = embedding_service.generate_embedding(request.query)
-        query_embedding_array = np.array(query_embedding, dtype=np.float32)
-
-        # Search
-        results = await vector_store.search(
-            query_embedding=query_embedding_array,
+        return await search_service.search_documents(
+            query=request.query,
             limit=request.limit,
             min_score=request.min_score,
             filters=request.filters,
-        )
-
-        # Format results
-        document_chunks = [
-            DocumentChunk(
-                chunk_id=result["chunk_id"],
-                text=result["text"],
-                metadata={
-                    "document_id": result.get("document_id"),
-                    "document_filename": result.get("document_filename"),
-                    "chunk_index": result.get("chunk_index"),
-                    **result.get("metadata", {}),
-                },
-                similarity_score=result.get("similarity_score"),
-            )
-            for result in results
-        ]
-
-        return SearchResponse(
-            query=request.query,
-            results=document_chunks,
-            total_found=len(document_chunks),
         )
 
     except ValueError as e:
