@@ -114,9 +114,7 @@ class DocumentStorageService:
         Returns:
             Chunk object or None if not found
         """
-        result = await session.execute(
-            select(Chunk).filter(Chunk.id == chunk_id)
-        )
+        result = await session.execute(select(Chunk).filter(Chunk.id == chunk_id))
         return result.scalar_one_or_none()
 
     def store_embedding(self, chunk_id: str, embedding: List[float], model_name: str):

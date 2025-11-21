@@ -8,8 +8,13 @@ from app.api.dependencies import (
     get_search_service,
     get_storage_service,
 )
-from app.api.models import (ChatMessage, ChatRequest, ChatResponse,
-                            SearchRequest, SearchResponse)
+from app.api.models import (
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    SearchRequest,
+    SearchResponse,
+)
 from app.services.conversation_service import ConversationService
 from app.services.rag_service import RAGService
 from app.services.search_service import SearchService

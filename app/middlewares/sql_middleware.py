@@ -24,4 +24,3 @@ class SQLAlchemyMiddleware:
         finally:
             await session.close()
             reset_session_context(context=context)
-

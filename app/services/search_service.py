@@ -1,9 +1,9 @@
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import numpy as np
 
-from app.api.models import DocumentChunk, SearchRequest, SearchResponse
+from app.api.models import DocumentChunk, SearchResponse
 from app.db.vector_store import VectorStore
 from app.services.embedding_service import EmbeddingService
 
@@ -86,4 +86,3 @@ class SearchService:
             results=document_chunks,
             total_found=len(document_chunks),
         )
-

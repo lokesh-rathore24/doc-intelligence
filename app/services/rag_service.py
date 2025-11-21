@@ -368,7 +368,9 @@ class RAGService:
         """
         # Create or get conversation
         if conversation_id:
-            conversation = await self.conversation_service.get_conversation(conversation_id)
+            conversation = await self.conversation_service.get_conversation(
+                conversation_id
+            )
             if not conversation:
                 logger.warning(
                     f"Conversation {conversation_id} not found, creating new one"
@@ -389,8 +391,10 @@ class RAGService:
             )
         else:
             # Fallback to DB history if no request history provided
-            history_messages = await self.conversation_service.get_conversation_messages(
-                conversation_id, limit=10
+            history_messages = (
+                await self.conversation_service.get_conversation_messages(
+                    conversation_id, limit=10
+                )
             )
             conversation_history = [
                 {"role": msg.role, "content": msg.content} for msg in history_messages

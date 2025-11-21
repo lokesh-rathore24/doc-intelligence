@@ -5,11 +5,12 @@ from typing import Dict, List, Optional
 
 import numpy as np
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from app.db.models import Chunk, Embedding
 from app.db.session import session, transactional
 from app.services.embedding_service import EmbeddingService
-from sqlalchemy.orm import selectinload
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,8 +59,11 @@ class VectorStore:
                             self._embeddings_cache[emb.chunk_id] = np.array(
                                 vector, dtype=np.float32
                             )
-                    except:
+                    except Exception as e:
                         # Try JSON deserialization
+                        logger.warning(
+                            f"Failed to load embedding for chunk {emb.chunk_id}: {e}"
+                        )
                         vector = json.loads(emb.embedding_vector.decode("utf-8"))
                         self._embeddings_cache[emb.chunk_id] = np.array(
                             vector, dtype=np.float32
@@ -146,14 +150,14 @@ class VectorStore:
                 : limit * 3
             ]  # Get more candidates for diversity
             candidate_chunk_ids = [chunk_id for chunk_id, _ in top_candidates]
-            
+
             # Bulk fetch all candidate chunks
             result = await session.execute(
                 select(Chunk).filter(Chunk.id.in_(candidate_chunk_ids))
             )
             candidate_chunks = result.scalars().all()
             chunk_dict = {chunk.id: chunk for chunk in candidate_chunks}
-            
+
             document_counts = {}  # Track how many chunks we've selected per document
             selected_results = []
 
@@ -192,14 +196,14 @@ class VectorStore:
             .filter(Chunk.id.in_(chunk_ids))
         )
         chunks = result.scalars().all()
-        
+
         # Create a dictionary for O(1) lookup
         chunk_dict = {chunk.id: chunk for chunk in chunks}
-        
+
         # Build results maintaining the order from top_results
         results = []
         seen_documents = set()
-        
+
         for chunk_id, score in top_results:
             chunk = chunk_dict.get(chunk_id)
             if chunk:
@@ -225,7 +229,9 @@ class VectorStore:
         return results
 
     @transactional
-    async def add_embedding(self, chunk_id: str, embedding: List[float], model_name: str):
+    async def add_embedding(
+        self, chunk_id: str, embedding: List[float], model_name: str
+    ):
         """
         Add or update an embedding for a chunk.
 

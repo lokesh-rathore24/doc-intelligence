@@ -37,7 +37,9 @@ def get_rag_service(
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> RAGService:
     """Dependency to get RAG service."""
-    return RAGService(embedding_service, vector_store, storage_service, conversation_service)
+    return RAGService(
+        embedding_service, vector_store, storage_service, conversation_service
+    )
 
 
 def get_search_service(
@@ -46,4 +48,3 @@ def get_search_service(
 ) -> SearchService:
     """Dependency to get search service."""
     return SearchService(embedding_service, vector_store)
-

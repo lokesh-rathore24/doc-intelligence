@@ -7,11 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import async_sessionmaker
 
 # Context variable to store session per request
-_session_context: ContextVar[Optional[Token]] = ContextVar('_session_context', default=None)
-_session_id_context: ContextVar[Optional[str]] = ContextVar('_session_id_context', default=None)
+_session_context: ContextVar[Optional[Token]] = ContextVar(
+    "_session_context", default=None
+)
+_session_id_context: ContextVar[Optional[str]] = ContextVar(
+    "_session_id_context", default=None
+)
 
 # Global session accessor
-_session: ContextVar[Optional[AsyncSession]] = ContextVar('_session', default=None)
+_session: ContextVar[Optional[AsyncSession]] = ContextVar("_session", default=None)
 
 
 def set_session_context(session_id: str) -> Token:
@@ -32,18 +36,20 @@ def get_session() -> AsyncSession:
     """Get current session from context."""
     session = _session.get()
     if session is None:
-        raise RuntimeError("Session not found in context. Make sure SQLAlchemyMiddleware is installed.")
+        raise RuntimeError(
+            "Session not found in context. Make sure SQLAlchemyMiddleware is installed."
+        )
     return session
 
 
 # Export session as a module-level property-like accessor
 class SessionProxy:
     """Proxy to access session from context."""
-    
+
     def __getattr__(self, name):
         """Delegate attribute access to the session from context."""
         return getattr(get_session(), name)
-    
+
     def __call__(self, *args, **kwargs):
         """Allow session to be called as a function to get the actual session."""
         return get_session()
@@ -55,7 +61,7 @@ session = SessionProxy()
 
 class Transactional:
     """Decorator to handle database transactions automatically."""
-    
+
     def __call__(self, func):
         @wraps(func)
         async def _transactional(*args, **kwargs):
@@ -68,10 +74,9 @@ class Transactional:
                 raise e
             finally:
                 await session.close()
-        
+
         return _transactional
 
 
 # Create an instance to use as decorator
 transactional = Transactional()
-

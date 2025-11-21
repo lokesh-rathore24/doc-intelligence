@@ -13,7 +13,6 @@ class ChatMessage(BaseModel):
     content: str = Field(..., description="Content of the message")
 
 
-
 class ChatRequest(BaseModel):
     """Request model for chat completions."""
 
