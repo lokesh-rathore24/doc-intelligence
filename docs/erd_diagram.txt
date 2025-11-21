@@ -1,0 +1,107 @@
+Entity Relationship Diagram (ERD)
+==================================
+
+┌─────────────────────────────────────────────────────────────────┐
+│                         documents                                 │
+├─────────────────────────────────────────────────────────────────┤
+│ PK │ id              │ String                                    │
+│    │ filename        │ String (indexed)                          │
+│    │ file_path       │ String                                    │
+│    │ uploaded_at     │ DateTime                                  │
+│    │ metadata        │ JSON                                      │
+└────┼────────────────────────────────────────────────────────────┘
+     │
+     │ 1
+     │
+     │ has many
+     │
+     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                          chunks                                  │
+├─────────────────────────────────────────────────────────────────┤
+│ PK │ id              │ String                                    │
+│ FK │ document_id     │ String → documents.id (CASCADE DELETE)   │
+│    │ text            │ Text                                      │
+│    │ chunk_index     │ Integer                                   │
+│    │ metadata        │ JSON                                      │
+│    │ created_at      │ DateTime                                  │
+│                                                                  │
+│ Indexes:                                                         │
+│   - document_id                                                  │
+│   - (document_id, chunk_index) composite                         │
+└────┼────────────────────────────────────────────────────────────┘
+     │
+     │ 1
+     │
+     │ has one
+     │
+     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                        embeddings                                │
+├─────────────────────────────────────────────────────────────────┤
+│ PK │ id              │ String                                    │
+│ FK │ chunk_id        │ String → chunks.id (CASCADE DELETE)      │
+│    │                 │ (UNIQUE)                                  │
+│    │ embedding_vector│ BLOB (pickled numpy array)                │
+│    │ model_name      │ String                                    │
+│    │ created_at      │ DateTime                                  │
+│                                                                  │
+│ Indexes:                                                         │
+│   - chunk_id (unique)                                            │
+└──────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────┐
+│                      conversations                               │
+├─────────────────────────────────────────────────────────────────┤
+│ PK │ id              │ String                                    │
+│    │ created_at      │ DateTime                                  │
+│    │ updated_at      │ DateTime                                  │
+│    │ metadata        │ JSON                                      │
+└────┼────────────────────────────────────────────────────────────┘
+     │
+     │ 1
+     │
+     │ has many
+     │
+     ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                         messages                                 │
+├─────────────────────────────────────────────────────────────────┤
+│ PK │ id              │ String                                    │
+│ FK │ conversation_id │ String → conversations.id (CASCADE)     │
+│    │ role            │ String ('user', 'assistant', 'system')   │
+│    │ content         │ Text                                      │
+│    │ created_at      │ DateTime                                  │
+│    │ metadata        │ JSON                                      │
+│                                                                  │
+│ Indexes:                                                         │
+│   - conversation_id                                              │
+│   - (conversation_id, created_at) composite                     │
+└──────────────────────────────────────────────────────────────────┘
+
+Relationships:
+──────────────
+
+documents (1) ──────< (many) chunks
+  - One document has many chunks
+  - On document delete, all chunks are deleted (CASCADE)
+
+chunks (1) ──────< (1) embeddings
+  - One chunk has one embedding
+  - On chunk delete, embedding is deleted (CASCADE)
+  - chunk_id is UNIQUE in embeddings table
+
+conversations (1) ──────< (many) messages
+  - One conversation has many messages
+  - On conversation delete, all messages are deleted (CASCADE)
+  - Messages ordered by created_at
+
+Key Design Decisions:
+─────────────────────
+
+1. Embeddings stored as BLOB (pickled numpy arrays) for efficiency
+2. CASCADE deletes ensure data consistency
+3. Indexes on foreign keys and frequently queried fields
+4. Composite indexes for common query patterns
+5. JSON fields for flexible metadata storage
+6. UUIDs for all primary keys (string type)
