@@ -1,38 +1,16 @@
+"""Text chunking service that splits documents into overlapping chunks while preserving structure."""
+
 import logging
 import re
 from typing import Dict, List
 
+from app.constants import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_CHUNK_SIZE,
+)
+
 logger = logging.getLogger(__name__)
-
-
-"""
-Technical Design
-- Chunks are split into paragraphs and sentences to preserve document structure.
-# chunckiing mechnisam
-    START: Get text
-    ↓
-    Normalize text
-    ↓
-    Split into paragraphs
-    ↓
-    For each paragraph:
-    ↓
-    Is paragraph > 1000 chars?
-    ├─ YES → Split into sentences → Add sentences to chunks
-    └─ NO → Try to add to current chunk
-            ↓
-            Does it fit?
-            ├─ YES → Add paragraph
-            └─ NO → Save chunk, start new with overlap
-    ↓
-    Add final chunk
-    ↓
-    Post-process:
-    - Merge tiny chunks
-    - Split huge chunks
-    ↓
-    RETURN: List of chunks
-"""
 
 
 class ChunkingService:
@@ -40,9 +18,9 @@ class ChunkingService:
 
     def __init__(
         self,
-        chunk_size: int = 5000,
-        chunk_overlap: int = 500,
-        min_chunk_size: int = 100,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+        min_chunk_size: int = DEFAULT_MIN_CHUNK_SIZE,
     ):
         """
         Initialize the chunking service.

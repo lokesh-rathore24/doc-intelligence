@@ -5,21 +5,18 @@ from typing import List
 
 from openai import APIError, OpenAI, RateLimitError
 
+from app.constants import DEFAULT_EMBEDDING_MODEL, DEFAULT_MAX_RETRIES
+
 logger = logging.getLogger(__name__)
 
 
-"""
-Technical Design
-- Embeddings are generated using the OpenAI API (text-embedding-3-small model).
-- Embeddings are cached in memory for fast retrieval.
-- Embeddings are stored in the database (sqlite3) as BLOB (pickled numpy arrays).
-"""
+"""Service for generating text embeddings using OpenAI API."""
 
 
 class EmbeddingService:
     """Service for generating text embeddings using OpenAI API."""
 
-    def __init__(self, model: str = "text-embedding-3-small", api_key: str = None):
+    def __init__(self, model: str = DEFAULT_EMBEDDING_MODEL, api_key: str = None):
         """
         Initialize the embedding service.
 
@@ -33,7 +30,9 @@ class EmbeddingService:
             raise ValueError("OPENAI_API_KEY environment variable is required")
         self.client = OpenAI(api_key=api_key)
 
-    def generate_embedding(self, text: str, max_retries: int = 3) -> List[float]:
+    def generate_embedding(
+        self, text: str, max_retries: int = DEFAULT_MAX_RETRIES
+    ) -> List[float]:
         """
         Generate an embedding for a single text.
 
@@ -73,7 +72,7 @@ class EmbeddingService:
                 raise
 
     def generate_embeddings_batch(
-        self, texts: List[str], max_retries: int = 3
+        self, texts: List[str], max_retries: int = DEFAULT_MAX_RETRIES
     ) -> List[List[float]]:
         """
         Generate embeddings for multiple texts in batch.

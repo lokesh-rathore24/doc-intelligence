@@ -1,3 +1,4 @@
+"""Vector storage and similarity search for document chunks using cosine similarity."""
 import json
 import logging
 import pickle
@@ -7,20 +8,12 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from app.constants import DEFAULT_MIN_SIMILARITY_SCORE, DEFAULT_RETRIEVAL_LIMIT
 from app.db.models import Chunk, Embedding
 from app.db.session import session, transactional
 from app.services.embedding_service import EmbeddingService
 
 logger = logging.getLogger(__name__)
-
-
-"""
-# Technical Design
-- Embeddings are stored as numpy arrays in the database.
-- Embeddings are retrieved from the database using cosine similarity.
-- Embeddings are cached in memory for fast retrieval.
-- Embeddings are stored in the database (sqlite3) as BLOB (pickled numpy arrays).
-"""
 
 
 class VectorStore:
@@ -107,8 +100,8 @@ class VectorStore:
     async def search(
         self,
         query_embedding: np.ndarray,
-        limit: int = 5,
-        min_score: float = 0.0,
+        limit: int = DEFAULT_RETRIEVAL_LIMIT,
+        min_score: float = DEFAULT_MIN_SIMILARITY_SCORE,
         filters: Optional[Dict] = None,
         max_per_document: Optional[int] = None,
     ) -> List[Dict]:

@@ -1,3 +1,5 @@
+"""Service for managing conversation sessions and chat messages."""
+
 import logging
 import uuid
 from datetime import datetime
@@ -5,6 +7,7 @@ from typing import Dict, List, Optional
 
 from sqlalchemy import select
 
+from app.constants import MESSAGE_PREVIEW_LENGTH
 from app.db.models import Conversation, Message
 from app.db.session import session, transactional
 
@@ -146,8 +149,8 @@ class ConversationService:
             preview = "No messages"
             if first_message:
                 preview = (
-                    first_message.content[:100] + "..."
-                    if len(first_message.content) > 100
+                    first_message.content[:MESSAGE_PREVIEW_LENGTH] + "..."
+                    if len(first_message.content) > MESSAGE_PREVIEW_LENGTH
                     else first_message.content
                 )
 

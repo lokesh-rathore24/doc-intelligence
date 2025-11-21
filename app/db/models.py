@@ -1,7 +1,18 @@
+"""SQLAlchemy ORM models for documents, chunks, embeddings, conversations, and messages."""
+
 from datetime import datetime
 
-from sqlalchemy import (BLOB, JSON, Column, DateTime, ForeignKey, Index,
-                        Integer, String, Text)
+from sqlalchemy import (
+    BLOB,
+    JSON,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -19,7 +30,6 @@ class Document(Base):
     uploaded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     meta_data = Column(JSON, nullable=True)
 
-    # Relationships
     chunks = relationship(
         "Chunk", back_populates="document", cascade="all, delete-orphan"
     )

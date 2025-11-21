@@ -1,9 +1,12 @@
+"""Service for performing semantic vector search on document chunks."""
+
 import logging
 from typing import Dict, Optional
 
 import numpy as np
 
 from app.api.models import DocumentChunk, SearchResponse
+from app.constants import DEFAULT_MIN_SIMILARITY_SCORE, DEFAULT_RETRIEVAL_LIMIT
 from app.db.vector_store import VectorStore
 from app.services.embedding_service import EmbeddingService
 
@@ -31,8 +34,8 @@ class SearchService:
     async def search_documents(
         self,
         query: str,
-        limit: int = 5,
-        min_score: float = 0.0,
+        limit: int = DEFAULT_RETRIEVAL_LIMIT,
+        min_score: float = DEFAULT_MIN_SIMILARITY_SCORE,
         filters: Optional[Dict] = None,
     ) -> SearchResponse:
         """

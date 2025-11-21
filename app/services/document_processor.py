@@ -1,3 +1,5 @@
+"""PDF document processing pipeline: extraction, chunking, storage, and embedding generation."""
+
 import logging
 from pathlib import Path
 

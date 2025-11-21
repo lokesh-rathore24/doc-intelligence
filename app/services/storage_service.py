@@ -1,3 +1,5 @@
+"""Service for storing and retrieving documents and their text chunks from the database."""
+
 import logging
 import uuid
 from typing import Dict, List, Optional

@@ -7,6 +7,19 @@ import numpy as np
 from openai import APIError, OpenAI, RateLimitError
 
 from app.api.models import ChatRequest
+from app.constants import (
+    CONVERSATION_HISTORY_LIMIT,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_MAX_PER_DOCUMENT,
+    DEFAULT_MAX_PER_DOCUMENT_LARGE,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MIN_SIMILARITY_SCORE,
+    DEFAULT_RETRIEVAL_LIMIT,
+    DEFAULT_RETRIEVAL_LIMIT_LARGE,
+    DEFAULT_TEMPERATURE,
+    SHORT_QUERY_THRESHOLD,
+    TEXT_PREVIEW_LENGTH,
+)
 from app.db.vector_store import VectorStore
 from app.services.conversation_service import ConversationService
 from app.services.embedding_service import EmbeddingService
@@ -14,13 +27,7 @@ from app.services.storage_service import DocumentStorageService
 
 logger = logging.getLogger(__name__)
 
-"""
-Technical Design
-- Retrieval is done using the vector store.
-- Response is generated using the LLM (gpt-3.5-turbo model).
-- Response is formatted to include sources and usage information.
-- Response is cached in memory for fast retrieval.
-"""
+"""Retrieval-Augmented Generation service: retrieves relevant context and generates responses using LLM."""
 
 
 class RAGService:
@@ -32,7 +39,7 @@ class RAGService:
         vector_store: VectorStore,
         storage_service: DocumentStorageService,
         conversation_service: ConversationService,
-        llm_model: str = "gpt-3.5-turbo",
+        llm_model: str = DEFAULT_LLM_MODEL,
         api_key: str = None,
     ):
         """
@@ -60,9 +67,9 @@ class RAGService:
     async def retrieve_context(
         self,
         query: str,
-        limit: int = 10,
-        min_score: float = 0.0,
-        max_per_document: int = 3,
+        limit: int = DEFAULT_RETRIEVAL_LIMIT_LARGE,
+        min_score: float = DEFAULT_MIN_SIMILARITY_SCORE,
+        max_per_document: int = DEFAULT_MAX_PER_DOCUMENT_LARGE,
     ) -> List[Dict]:
         """
         Retrieve relevant context chunks for a query with document diversity.
@@ -105,8 +112,8 @@ class RAGService:
         context_chunks: List[Dict],
         conversation_history: Optional[List[Dict]] = None,
         max_tokens: Optional[int] = None,
-        temperature: float = 0.7,
-        max_retries: int = 3,
+        temperature: float = DEFAULT_TEMPERATURE,
+        max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> Dict:
         """
         Generate a response using retrieved context and conversation history.
@@ -144,8 +151,8 @@ class RAGService:
                     "chunk_index": chunk_idx,
                     "similarity_score": chunk.get("similarity_score"),
                     "text_preview": (
-                        chunk_text[:200] + "..."
-                        if len(chunk_text) > 200
+                        chunk_text[:TEXT_PREVIEW_LENGTH] + "..."
+                        if len(chunk_text) > TEXT_PREVIEW_LENGTH
                         else chunk_text
                     ),
                 }
@@ -213,10 +220,10 @@ class RAGService:
         # Add conversation history if provided (before context)
         # This helps the LLM understand the conversation context
         if conversation_history:
-            # Take last 10 messages to manage context window (keep recent context)
+            # Take last messages to manage context window (keep recent context)
             recent_history = (
-                conversation_history[-10:]
-                if len(conversation_history) > 10
+                conversation_history[-CONVERSATION_HISTORY_LIMIT:]
+                if len(conversation_history) > CONVERSATION_HISTORY_LIMIT
                 else conversation_history
             )
             logger.info(
@@ -285,12 +292,12 @@ class RAGService:
 
             messages.append({"role": "user", "content": user_message})
 
-        # Add conversation history if provided (last 10 messages to avoid token limits)
+        # Add conversation history if provided (last messages to avoid token limits)
         if conversation_history:
-            # Take last 10 messages to manage context window
+            # Take last messages to manage context window
             recent_history = (
-                conversation_history[-10:]
-                if len(conversation_history) > 10
+                conversation_history[-CONVERSATION_HISTORY_LIMIT:]
+                if len(conversation_history) > CONVERSATION_HISTORY_LIMIT
                 else conversation_history
             )
             # Insert history before the current query
@@ -346,10 +353,10 @@ class RAGService:
         query: str,
         conversation_id: Optional[str] = None,
         request_history: Optional[List[Dict]] = None,
-        limit: int = 5,
-        min_score: float = 0.0,
+        limit: int = DEFAULT_RETRIEVAL_LIMIT,
+        min_score: float = DEFAULT_MIN_SIMILARITY_SCORE,
         max_tokens: Optional[int] = None,
-        temperature: float = 0.7,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> Dict:
         """
         Main RAG pipeline method: retrieve context and generate response.
@@ -393,7 +400,7 @@ class RAGService:
             # Fallback to DB history if no request history provided
             history_messages = (
                 await self.conversation_service.get_conversation_messages(
-                    conversation_id, limit=10
+                    conversation_id, limit=CONVERSATION_HISTORY_LIMIT
                 )
             )
             conversation_history = [
@@ -417,17 +424,17 @@ class RAGService:
                     break
 
             # For very short queries that might be follow-ups, enhance with context
-            if len(query.split()) < 5 and last_assistant_msg:
+            if len(query.split()) < SHORT_QUERY_THRESHOLD and last_assistant_msg:
                 # This might be a follow-up, but we'll still use the query as-is for retrieval
                 # The LLM will use conversation history to understand context
                 pass
 
-        # Retrieve context with document diversity (max 2 chunks per document by default)
+        # Retrieve context with document diversity
         context_chunks = await self.retrieve_context(
             retrieval_query,
             limit=limit,
             min_score=min_score,
-            max_per_document=2,  # Ensure we get chunks from multiple documents
+            max_per_document=DEFAULT_MAX_PER_DOCUMENT,  # Ensure we get chunks from multiple documents
         )
 
         # Generate response with full conversation history
@@ -487,8 +494,8 @@ class RAGService:
             query=query,
             conversation_id=request.conversation_id,
             request_history=request_history,
-            limit=5,
-            min_score=0.0,
+            limit=DEFAULT_RETRIEVAL_LIMIT,
+            min_score=DEFAULT_MIN_SIMILARITY_SCORE,
             max_tokens=request.max_tokens,
             temperature=request.temperature,
         )

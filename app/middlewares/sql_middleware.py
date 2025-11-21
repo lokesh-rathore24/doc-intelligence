@@ -1,3 +1,10 @@
+"""
+This module provides the SQLAlchemy middleware for the application.
+- It is used to create a new session for each request.
+- The session is used to execute the database operations.
+- The session is closed after the request is processed.
+- The session is reset after the request is processed.
+"""
 from uuid import uuid4
 
 from starlette.types import ASGIApp, Receive, Scope, Send

@@ -1,3 +1,5 @@
+"""Database engine and session factory setup for async SQLAlchemy operations."""
+
 import os
 
 from dotenv import load_dotenv

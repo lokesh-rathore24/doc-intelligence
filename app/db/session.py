@@ -1,3 +1,5 @@
+"""Context-based per-request database session management for async operations."""
+
 from contextvars import ContextVar, Token
 from functools import wraps
 from typing import Optional
