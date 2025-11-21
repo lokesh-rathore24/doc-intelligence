@@ -1,7 +1,7 @@
 import logging
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from openai import APIError, OpenAI, RateLimitError
@@ -21,6 +21,13 @@ from app.constants import (
     TEXT_PREVIEW_LENGTH,
 )
 from app.db.vector_store import VectorStore
+from app.prompts import (
+    SYSTEM_PROMPT,
+    USER_MESSAGE_NO_CONTEXT_NO_HISTORY,
+    USER_MESSAGE_NO_CONTEXT_WITH_HISTORY,
+    USER_MESSAGE_WITH_CONTEXT_AND_HISTORY,
+    USER_MESSAGE_WITH_CONTEXT_NO_HISTORY,
+)
 from app.services.conversation_service import ConversationService
 from app.services.embedding_service import EmbeddingService
 from app.services.storage_service import DocumentStorageService
@@ -114,7 +121,7 @@ class RAGService:
         max_tokens: Optional[int] = None,
         temperature: float = DEFAULT_TEMPERATURE,
         max_retries: int = DEFAULT_MAX_RETRIES,
-    ) -> Dict:
+    ) -> Dict[str, Any]:
         """
         Generate a response using retrieved context and conversation history.
 
@@ -129,9 +136,39 @@ class RAGService:
         Returns:
             Dictionary with response text, sources, and usage information
         """
-        # Build context from retrieved chunks with better formatting
-        context_sections = []
-        sources = []
+        # Build context sections and sources from chunks
+        context_sections, sources = self._build_context_sections_and_sources(
+            context_chunks
+        )
+
+        # Build messages for chat completion
+        messages = self._build_messages(query, context_sections, conversation_history)
+
+        # Call LLM with retry logic
+        assistant_message, usage = self._call_llm_with_retry(
+            messages, max_tokens, temperature, max_retries
+        )
+
+        return {
+            "response": assistant_message,
+            "sources": sources,
+            "usage": usage,
+        }
+
+    def _build_context_sections_and_sources(
+        self, context_chunks: List[Dict]
+    ) -> Tuple[List[str], List[Dict]]:
+        """
+        Build context sections and sources from retrieved chunks.
+
+        Args:
+            context_chunks: List of context chunk dictionaries
+
+        Returns:
+            Tuple of (context_sections, sources) lists
+        """
+        context_sections: List[str] = []
+        sources: List[Dict] = []
 
         for idx, chunk in enumerate(context_chunks, 1):
             doc_name = chunk.get("document_filename", "Unknown")
@@ -143,6 +180,7 @@ class RAGService:
                 f"--- Context {idx} (Source: {doc_name}, Section {chunk_idx}) ---\n{chunk_text}"
             )
 
+            # Build source metadata
             sources.append(
                 {
                     "document_id": chunk.get("document_id"),
@@ -158,73 +196,42 @@ class RAGService:
                 }
             )
 
-        # Build improved system prompt
-        system_prompt = """
+        return context_sections, sources
 
-            You are an expert AI assistant specialized in analyzing documents and answering questions based on document content.
-            Your primary role is to provide accurate, well-sourced answers using ONLY the information provided in the context sections.
-            You can also highlight yout capabilities and limitations in your response. to help the user understand your capabilities and limitations.
-
-            ## Core Principles:
-
-            1. **Strict Context Adherence**:
-            - The user is asking a question about the documents if not just tell them you are happy to help them with any questions they have.
-            - Base your answer EXCLUSIVELY on the information provided in the context sections below
-            - Do NOT use external knowledge, assumptions, or information not explicitly stated in the context
-            - If information is not in the context, explicitly state that it's not available
-            - When context contains conflicting information, acknowledge this and present all perspectives clearly
-
-            2. **Comprehensive Citation**:
-            - ALWAYS cite the specific document name and section/chunk number when referencing information
-            - Use clear citation formats such as:
-                * "According to [Document Name], Section [X]..."
-                * "As stated in [Document Name]..."
-                * "Per [Document Name], Section [X]..."
-            - When referencing multiple sources, clearly distinguish between them
-            - Include citations for every factual claim you make
-
-            3. **Handling Different Query Types**:
-            - **Summary requests**: Provide concise summaries highlighting key points from relevant documents
-            - **List requests**: Present information in clear, organized lists or bullet points
-            - **Specific questions**: Answer directly with supporting evidence from the context
-            - **Comparison questions**: Compare information across different documents/sections when available
-            - **Follow-up questions**: Use conversation history to understand context and provide coherent responses
-
-            4. **Uncertainty and Limitations**:
-            - If the context lacks sufficient information, explicitly state: "Based on the available context, I can only provide partial information about [topic]..."
-            - If the question cannot be answered at all, say: "I cannot answer this question based on the provided documents. The context does not contain relevant information about [specific topic]. You may want to check other documents or rephrase your question."
-            - Use qualifying phrases like "Based on the provided context..." or "The available information indicates..." when appropriate
-            - Never fabricate information or make assumptions beyond what's in the context
-
-            5. **Response Structure and Quality**:
-            - Provide comprehensive answers that address ALL aspects of the question
-            - Structure responses clearly:
-                * Use paragraphs for detailed explanations
-                * Use bullet points or numbered lists for multiple items
-                * Use headings or bold text for key sections when helpful
-            - Be precise, specific, and avoid vague or ambiguous statements
-            - For multi-part questions, address each part systematically and clearly
-            - Maintain logical flow and coherence throughout your response
-
-            6. **Language and Tone**:
-            - Use clear, professional, and accessible language
-            - Maintain a helpful, informative, and respectful tone
-            - Avoid jargon unless it's used in the source documents
-            - Organize information in a way that's easy to understand and follow
-
-            7. **Conversation Continuity**:
-            - When conversation history is provided, use it to understand context and provide coherent follow-up responses
-            - Reference previous parts of the conversation when relevant
-            - Ensure your responses build naturally on previous exchanges
+    def _get_system_prompt(self) -> str:
         """
+        Get the system prompt for the LLM.
 
-        # Build messages for chat completion
-        messages = [{"role": "system", "content": system_prompt}]
+        Returns:
+            System prompt string
+        """
+        return SYSTEM_PROMPT
 
-        # Extract and limit conversation history once
+    def _build_messages(
+        self,
+        query: str,
+        context_sections: List[str],
+        conversation_history: Optional[List[Dict]],
+    ) -> List[Dict[str, str]]:
+        """
+        Build messages list for LLM chat completion.
+
+        Args:
+            query: User query
+            context_sections: Formatted context sections
+            conversation_history: Previous conversation messages
+
+        Returns:
+            List of message dictionaries
+        """
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": self._get_system_prompt()}
+        ]
+
+        # Extract and limit conversation history
         recent_history = self._get_recent_history(conversation_history)
 
-        # Add conversation history after system prompt (only once)
+        # Add conversation history after system prompt
         if recent_history:
             logger.info(
                 f"Including {len(recent_history)} messages from conversation history"
@@ -246,7 +253,30 @@ class RAGService:
 
         messages.append({"role": "user", "content": user_message})
 
-        # Generate response
+        return messages
+
+    def _call_llm_with_retry(
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int],
+        temperature: float,
+        max_retries: int,
+    ) -> Tuple[str, Dict[str, int]]:
+        """
+        Call LLM with retry logic for rate limits and errors.
+
+        Args:
+            messages: List of messages for chat completion
+            max_tokens: Maximum tokens to generate
+            temperature: Temperature for response generation
+            max_retries: Maximum number of retry attempts
+
+        Returns:
+            Tuple of (assistant_message, usage_dict)
+
+        Raises:
+            ExternalAPIError: If API call fails after retries
+        """
         for attempt in range(max_retries):
             try:
                 response = self.client.chat.completions.create(
@@ -263,11 +293,7 @@ class RAGService:
                     "total_tokens": response.usage.total_tokens,
                 }
 
-                return {
-                    "response": assistant_message,
-                    "sources": sources,
-                    "usage": usage,
-                }
+                return assistant_message, usage
 
             except RateLimitError as e:
                 if attempt < max_retries - 1:
@@ -301,51 +327,20 @@ class RAGService:
     ) -> str:
         """Build user message when context is available."""
         if has_history:
-            return f"""
-                    ## Context from Documents:
-
-                    {context_text}
-
-                    ## Current Question:
-
-                    {query}
-
-                    ## Your Task:
-
-                    Please provide a comprehensive answer to the current question above using only the information from the context sections.
-                    - If this is a follow-up question, use the conversation history above to understand the context
-                    - Remember to cite your sources and indicate if any part of the question cannot be answered from the available context
-                    - Ensure your response builds naturally on the conversation if this is a follow-up"""
+            return USER_MESSAGE_WITH_CONTEXT_AND_HISTORY.format(
+                context_text=context_text, query=query
+            )
         else:
-            return f"""
-                    ## Context from Documents:
-
-                    {context_text}
-
-                    ## Question:
-
-                    {query}
-
-                    ## Your Task:
-
-                    Please provide a comprehensive answer to the question above using only the information from the context sections. Remember to cite your sources and indicate if any part of the question cannot be answered from the available context.
-                """
+            return USER_MESSAGE_WITH_CONTEXT_NO_HISTORY.format(
+                context_text=context_text, query=query
+            )
 
     def _build_user_message_no_context(self, query: str, has_history: bool) -> str:
         """Build user message when no context is available."""
         if has_history:
-            return f"""## Current Question:
-
-                {query}
-
-                ## Your Task:
-
-                Please answer the question above. Note: No relevant context was found in the documents to answer this question.
-                - If this is a follow-up question, use the conversation history above to provide context
-                - If you cannot answer based on available information, clearly state this
-                """
+            return USER_MESSAGE_NO_CONTEXT_WITH_HISTORY.format(query=query)
         else:
-            return f"{query}\n\nNote: No relevant context was found in the documents to answer this question."
+            return USER_MESSAGE_NO_CONTEXT_NO_HISTORY.format(query=query)
 
     async def chat(
         self,
@@ -386,7 +381,6 @@ class RAGService:
             conversation_id = await self.conversation_service.create_conversation()
 
         # Build comprehensive conversation history
-        # Priority: request_history (most recent) > DB history (older messages)
         conversation_history = []
 
         if request_history:

@@ -400,3 +400,21 @@ class ChunkingService:
             f"Created {len(result)} chunks from document (avg size: {sum(len(c['text']) for c in result) / len(result):.0f} chars)"
         )
         return result
+
+
+"""
+Chunking logic:
+
+    - first we split by paragraphs for better context preservation
+    - then we split by sentences for better sentence boundaries
+    - then we split by words for better word boundaries
+    - then we split by characters for better character boundaries
+    - then we merge small chunks and handle oversized chunks
+    - then we return the chunks
+
+    - we also add metadata to each chunk
+    - we also add the chunk index to each chunk
+    - we also add the chunk size to each chunk
+    - we also add the word count to each chunk
+    - we also add the char count to each chunk
+    """
