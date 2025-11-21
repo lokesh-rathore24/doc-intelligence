@@ -57,7 +57,6 @@ class SessionProxy:
         return get_session()
 
 
-# Create singleton instance
 session = SessionProxy()
 
 
@@ -80,5 +79,4 @@ class Transactional:
         return _transactional
 
 
-# Create an instance to use as decorator
 transactional = Transactional()

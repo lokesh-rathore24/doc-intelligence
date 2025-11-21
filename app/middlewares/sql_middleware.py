@@ -12,13 +12,9 @@ class SQLAlchemyMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
+        # Create a new session for the request
         session_id = str(uuid4())
         context = set_session_context(session_id=session_id)
-
         try:
             await self.app(scope, receive, send)
         except Exception as e:
