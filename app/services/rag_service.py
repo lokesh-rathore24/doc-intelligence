@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from openai import APIError, OpenAI, RateLimitError
 
-from app.api.models import ChatRequest
+from app.api.models import ChatMessage, ChatRequest, ChatResponse
 from app.constants import (
     CONVERSATION_HISTORY_LIMIT,
     DEFAULT_LLM_MODEL,
@@ -451,7 +451,7 @@ class RAGService:
             "usage": result["usage"],
         }
 
-    async def process_chat_request(self, request: ChatRequest) -> Dict:
+    async def process_chat_request(self, request: ChatRequest) -> ChatResponse:
         """
         Process a chat request by extracting user messages, validating, and preparing conversation history.
 
@@ -459,7 +459,7 @@ class RAGService:
             request: ChatRequest object containing messages and parameters
 
         Returns:
-            Dictionary with response, conversation_id, sources, and usage
+            ChatResponse object with message, conversation_id, sources, and usage
 
         Raises:
             ValueError: If no user messages are found in the request
@@ -493,4 +493,12 @@ class RAGService:
             temperature=request.temperature,
         )
 
-        return result
+        # Build ChatResponse object
+        response_message = ChatMessage(role="assistant", content=result["response"])
+
+        return ChatResponse(
+            message=response_message,
+            conversation_id=result["conversation_id"],
+            sources=result["sources"],
+            usage=result["usage"],
+        )

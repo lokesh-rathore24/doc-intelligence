@@ -8,13 +8,7 @@ from app.api.dependencies import (
     get_search_service,
     get_storage_service,
 )
-from app.api.models import (
-    ChatMessage,
-    ChatRequest,
-    ChatResponse,
-    SearchRequest,
-    SearchResponse,
-)
+from app.api.models import ChatRequest, ChatResponse, SearchRequest, SearchResponse
 from app.services.conversation_service import ConversationService
 from app.services.rag_service import RAGService
 from app.services.search_service import SearchService
@@ -36,16 +30,7 @@ async def chat(
     Supports conversation history by providing a conversation_id.
     """
     try:
-        result = await rag_service.process_chat_request(request)
-
-        response_message = ChatMessage(role="assistant", content=result["response"])
-
-        return ChatResponse(
-            message=response_message,
-            conversation_id=result["conversation_id"],
-            sources=result["sources"],
-            usage=result["usage"],
-        )
+        return await rag_service.process_chat_request(request)
 
     except ValueError as e:
         logger.error(f"Validation error in chat endpoint: {e}")
