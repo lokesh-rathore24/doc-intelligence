@@ -5,7 +5,6 @@ from typing import Dict, List, Optional
 
 import numpy as np
 from openai import APIError, OpenAI, RateLimitError
-from sqlalchemy.orm import Session
 
 from app.db.vector_store import VectorStore
 from app.services.embedding_service import EmbeddingService
@@ -27,7 +26,6 @@ class RAGService:
 
     def __init__(
         self,
-        db: Session,
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         storage_service: DocumentStorageService,
@@ -38,14 +36,12 @@ class RAGService:
         Initialize the RAG service.
 
         Args:
-            db: Database session
             embedding_service: Service for generating embeddings
             vector_store: Vector store for similarity search
             storage_service: Service for storing/retrieving documents and conversations
             llm_model: OpenAI model to use for chat completion
             api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
         """
-        self.db = db
         self.embedding_service = embedding_service
         self.vector_store = vector_store
         self.storage_service = storage_service
@@ -56,7 +52,7 @@ class RAGService:
             raise ValueError("OPENAI_API_KEY environment variable is required")
         self.client = OpenAI(api_key=api_key)
 
-    def retrieve_context(
+    async def retrieve_context(
         self,
         query: str,
         limit: int = 10,
@@ -82,7 +78,7 @@ class RAGService:
 
             # Search for similar chunks with document diversity
             # This ensures we get results from multiple documents, not just the top one
-            results = self.vector_store.search(
+            results = await self.vector_store.search(
                 query_embedding=query_embedding_array,
                 limit=limit,
                 min_score=min_score,
@@ -340,7 +336,7 @@ class RAGService:
                 logger.error(f"Unexpected error generating response: {e}")
                 raise
 
-    def chat(
+    async def chat(
         self,
         query: str,
         conversation_id: Optional[str] = None,
@@ -367,14 +363,14 @@ class RAGService:
         """
         # Create or get conversation
         if conversation_id:
-            conversation = self.storage_service.get_conversation(conversation_id)
+            conversation = await self.storage_service.get_conversation(conversation_id)
             if not conversation:
                 logger.warning(
                     f"Conversation {conversation_id} not found, creating new one"
                 )
-                conversation_id = self.storage_service.create_conversation()
+                conversation_id = await self.storage_service.create_conversation()
         else:
-            conversation_id = self.storage_service.create_conversation()
+            conversation_id = await self.storage_service.create_conversation()
 
         # Build comprehensive conversation history
         # Priority: request_history (most recent) > DB history (older messages)
@@ -388,7 +384,7 @@ class RAGService:
             )
         else:
             # Fallback to DB history if no request history provided
-            history_messages = self.storage_service.get_conversation_messages(
+            history_messages = await self.storage_service.get_conversation_messages(
                 conversation_id, limit=10
             )
             conversation_history = [
@@ -397,7 +393,7 @@ class RAGService:
             logger.info(f"Using {len(conversation_history)} messages from DB history")
 
         # Add user message to conversation (for persistence)
-        self.storage_service.add_message(conversation_id, "user", query)
+        await self.storage_service.add_message(conversation_id, "user", query)
 
         # Retrieve context - use query for retrieval, but consider conversation context
         # For follow-up questions, we might want to enhance the query with context
@@ -418,7 +414,7 @@ class RAGService:
                 pass
 
         # Retrieve context with document diversity (max 2 chunks per document by default)
-        context_chunks = self.retrieve_context(
+        context_chunks = await self.retrieve_context(
             retrieval_query,
             limit=limit,
             min_score=min_score,
@@ -435,7 +431,7 @@ class RAGService:
         )
 
         # Add assistant response to conversation (for persistence)
-        self.storage_service.add_message(
+        await self.storage_service.add_message(
             conversation_id, "assistant", result["response"]
         )
 

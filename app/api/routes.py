@@ -2,11 +2,15 @@ import logging
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
 
+from app.api.dependencies import (
+    get_embedding_service,
+    get_rag_service,
+    get_storage_service,
+    get_vector_store,
+)
 from app.api.models import (ChatMessage, ChatRequest, ChatResponse,
                             DocumentChunk, SearchRequest, SearchResponse)
-from app.db.database import get_db
 from app.db.vector_store import VectorStore
 from app.services.embedding_service import EmbeddingService
 from app.services.rag_service import RAGService
@@ -17,39 +21,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def get_embedding_service() -> EmbeddingService:
-    """Dependency to get embedding service."""
-    return EmbeddingService()
-
-
-def get_storage_service(db: Session = Depends(get_db)) -> DocumentStorageService:
-    """Dependency to get storage service."""
-    return DocumentStorageService(db)
-
-
-def get_vector_store(
-    db: Session = Depends(get_db),
-    embedding_service: EmbeddingService = Depends(get_embedding_service),
-) -> VectorStore:
-    """Dependency to get vector store."""
-    return VectorStore(db, embedding_service)
-
-
-def get_rag_service(
-    db: Session = Depends(get_db),
-    embedding_service: EmbeddingService = Depends(get_embedding_service),
-    vector_store: VectorStore = Depends(get_vector_store),
-    storage_service: DocumentStorageService = Depends(get_storage_service),
-) -> RAGService:
-    """Dependency to get RAG service."""
-    return RAGService(db, embedding_service, vector_store, storage_service)
-
-
 @router.post("/chat", response_model=ChatResponse, status_code=status.HTTP_200_OK)
 async def chat(
     request: ChatRequest,
     rag_service: RAGService = Depends(get_rag_service),
-    storage_service: DocumentStorageService = Depends(get_storage_service),
 ):
     """
     Chat endpoint for asking questions and getting answers with source citations.
@@ -57,12 +32,6 @@ async def chat(
     Supports conversation history by providing a conversation_id.
     """
     try:
-        if not request.messages:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one message is required",
-            )
-
         user_messages = [msg for msg in request.messages if msg.role == "user"]
         if not user_messages:
             raise HTTPException(
@@ -84,7 +53,7 @@ async def chat(
                 for msg in request.messages[:-1]
             ]
 
-        result = rag_service.chat(
+        result = await rag_service.chat(
             query=query,
             conversation_id=conversation_id,
             request_history=request_history,
@@ -123,14 +92,14 @@ async def get_conversation(
     Get conversation history by conversation ID.
     """
     try:
-        conversation = storage_service.get_conversation(conversation_id)
+        conversation = await storage_service.get_conversation(conversation_id)
         if not conversation:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Conversation {conversation_id} not found",
             )
 
-        messages = storage_service.get_conversation_messages(conversation_id)
+        messages = await storage_service.get_conversation_messages(conversation_id)
 
         return {
             "conversation_id": conversation_id,
@@ -167,7 +136,7 @@ async def list_documents(
     List all documents in the knowledge base.
     """
     try:
-        documents = storage_service.get_all_documents()
+        documents = await storage_service.get_all_documents()
 
         return {
             "total": len(documents),
@@ -200,14 +169,14 @@ async def get_document(
     Get document details by document ID.
     """
     try:
-        document = storage_service.get_document(document_id)
+        document = await storage_service.get_document(document_id)
         if not document:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Document {document_id} not found",
             )
 
-        chunks = storage_service.get_chunks_by_document(document_id)
+        chunks = await storage_service.get_chunks_by_document(document_id)
 
         return {
             "id": document.id,
@@ -244,7 +213,7 @@ async def search(
         query_embedding_array = np.array(query_embedding, dtype=np.float32)
 
         # Search
-        results = vector_store.search(
+        results = await vector_store.search(
             query_embedding=query_embedding_array,
             limit=request.limit,
             min_score=request.min_score,

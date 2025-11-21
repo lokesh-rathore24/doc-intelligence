@@ -1,39 +1,35 @@
 import os
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
+from dotenv import load_dotenv
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import StaticPool
 
 from app.db.models import Base
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./rag_pipeline.db")
+load_dotenv()
 
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./rag_pipeline.db")
 
-engine = create_engine(
+engine = create_async_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {},
     poolclass=StaticPool if "sqlite" in DATABASE_URL else None,
     echo=False,
 )
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+async_sessionmaker = async_sessionmaker(
+    engine, class_=AsyncSession, expire_on_commit=False
+)
 
 
-def init_db():
+async def init_db():
     """Initialize the database by creating all tables."""
-    Base.metadata.create_all(bind=engine)
-
-
-def get_db() -> Session:
-    """
-    Dependency function to get database session.
-    Use this in FastAPI route dependencies.
-    """
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
 
 
 class Database:
@@ -42,12 +38,12 @@ class Database:
     def __init__(self):
         """Initialize the database."""
         self.engine = engine
-        self.SessionLocal = SessionLocal
+        self.async_sessionmaker = async_sessionmaker
 
-    def get_session(self) -> Session:
+    async def get_session(self) -> AsyncSession:
         """Get a new database session."""
-        return self.SessionLocal()
+        return async_sessionmaker()
 
-    def init_database(self):
+    async def init_database(self):
         """Initialize database tables."""
-        init_db()
+        await init_db()

@@ -4,11 +4,12 @@ import pickle
 from typing import Dict, List, Optional
 
 import numpy as np
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from app.db.models import Chunk, Embedding
+from app.db.session import session, transactional
 from app.services.embedding_service import EmbeddingService
-
+from sqlalchemy.orm import selectinload
 logger = logging.getLogger(__name__)
 
 
@@ -24,26 +25,25 @@ logger = logging.getLogger(__name__)
 class VectorStore:
     """Interface for vector storage and similarity search using numpy."""
 
-    def __init__(self, db: Session, embedding_service: EmbeddingService):
+    def __init__(self, embedding_service: EmbeddingService):
         """
         Initialize the vector store.
 
         Args:
-            db: Database session
             embedding_service: Service for generating embeddings
         """
-        self.db = db
         self.embedding_service = embedding_service
         self._embeddings_cache: Optional[Dict[str, np.ndarray]] = None
         self._cache_loaded = False
 
-    def _load_embeddings_cache(self):
+    async def _load_embeddings_cache(self):
         """Load all embeddings into memory cache."""
         if self._cache_loaded:
             return
 
         logger.info("Loading embeddings into memory cache...")
-        embeddings = self.db.query(Embedding).all()
+        result = await session.execute(select(Embedding))
+        embeddings = list(result.scalars().all())
 
         self._embeddings_cache = {}
         for emb in embeddings:
@@ -100,7 +100,7 @@ class VectorStore:
         # Normalize to [0, 1] range (cosine similarity is [-1, 1])
         return (similarity + 1) / 2
 
-    def search(
+    async def search(
         self,
         query_embedding: np.ndarray,
         limit: int = 5,
@@ -122,7 +122,7 @@ class VectorStore:
         Returns:
             List of dictionaries with chunk_id, chunk data, and similarity_score
         """
-        self._load_embeddings_cache()
+        await self._load_embeddings_cache()
 
         if not self._embeddings_cache:
             logger.warning("No embeddings found in database")
@@ -130,13 +130,11 @@ class VectorStore:
 
         # Calculate similarities for all chunks
         similarities = []
-        chunk_document_map = {}  # Track which document each chunk belongs to
 
         for chunk_id, chunk_embedding in self._embeddings_cache.items():
             similarity = self._cosine_similarity(query_embedding, chunk_embedding)
             if similarity >= min_score:
                 similarities.append((chunk_id, similarity))
-                # Get document_id for this chunk (we'll fetch it later if needed)
 
         # Sort by similarity (descending)
         similarities.sort(key=lambda x: x[1], reverse=True)
@@ -147,11 +145,20 @@ class VectorStore:
             top_candidates = similarities[
                 : limit * 3
             ]  # Get more candidates for diversity
+            candidate_chunk_ids = [chunk_id for chunk_id, _ in top_candidates]
+            
+            # Bulk fetch all candidate chunks
+            result = await session.execute(
+                select(Chunk).filter(Chunk.id.in_(candidate_chunk_ids))
+            )
+            candidate_chunks = result.scalars().all()
+            chunk_dict = {chunk.id: chunk for chunk in candidate_chunks}
+            
             document_counts = {}  # Track how many chunks we've selected per document
             selected_results = []
 
             for chunk_id, score in top_candidates:
-                chunk = self.db.query(Chunk).filter(Chunk.id == chunk_id).first()
+                chunk = chunk_dict.get(chunk_id)
                 if not chunk:
                     continue
 
@@ -173,14 +180,29 @@ class VectorStore:
             # No diversity constraint, just take top-k
             top_results = similarities[:limit]
 
-        # Fetch chunk data from database
+        # Fetch chunk data from database using bulk query
+        if not top_results:
+            logger.info("No results to retrieve")
+            return []
+
+        chunk_ids = [chunk_id for chunk_id, _ in top_results]
+        result = await session.execute(
+            select(Chunk)
+            .options(selectinload(Chunk.document))
+            .filter(Chunk.id.in_(chunk_ids))
+        )
+        chunks = result.scalars().all()
+        
+        # Create a dictionary for O(1) lookup
+        chunk_dict = {chunk.id: chunk for chunk in chunks}
+        
+        # Build results maintaining the order from top_results
         results = []
         seen_documents = set()
-
+        
         for chunk_id, score in top_results:
-            chunk = self.db.query(Chunk).filter(Chunk.id == chunk_id).first()
+            chunk = chunk_dict.get(chunk_id)
             if chunk:
-                # Get document info
                 document = chunk.document
                 doc_filename = document.filename if document else None
                 seen_documents.add(doc_filename)
@@ -202,7 +224,8 @@ class VectorStore:
         )
         return results
 
-    def add_embedding(self, chunk_id: str, embedding: List[float], model_name: str):
+    @transactional
+    async def add_embedding(self, chunk_id: str, embedding: List[float], model_name: str):
         """
         Add or update an embedding for a chunk.
 
@@ -216,9 +239,10 @@ class VectorStore:
         embedding_bytes = pickle.dumps(embedding_array)
 
         # Check if embedding already exists
-        existing = (
-            self.db.query(Embedding).filter(Embedding.chunk_id == chunk_id).first()
+        result = await session.execute(
+            select(Embedding).filter(Embedding.chunk_id == chunk_id)
         )
+        existing = result.scalar_one_or_none()
 
         if existing:
             existing.embedding_vector = embedding_bytes
@@ -230,13 +254,9 @@ class VectorStore:
                 embedding_vector=embedding_bytes,
                 model_name=model_name,
             )
-            self.db.add(new_embedding)
-
-        # Update cache if loaded
-        if self._cache_loaded:
+            session.add(new_embedding)
+        if self._embeddings_cache:
             self._embeddings_cache[chunk_id] = embedding_array
-
-        self.db.commit()
 
     def clear_cache(self):
         """Clear the embeddings cache (useful after adding new embeddings)."""

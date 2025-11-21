@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 from typing import List
 
-from app.db.database import get_db
+from app.db.database import async_sessionmaker
 from app.services.embedding_service import EmbeddingService
 from app.services.chunking_service import ChunkingService
 from app.services.storage_service import DocumentStorageService
@@ -60,7 +60,7 @@ def extract_text_from_pdf(pdf_path: Path) -> str:
         raise
 
 
-def process_sample_documents(sample_data_path: Path = None):
+async def process_sample_documents(sample_data_path: Path):
     """
     Process PDF documents from sample_data folder.
 
@@ -69,98 +69,103 @@ def process_sample_documents(sample_data_path: Path = None):
                          If None, uses default location relative to project root.
     """
     try:
-        if sample_data_path is None:
-            # Default to sample_data folder in project root
-            # Assuming this file is in app/services/, go up 2 levels to project root
-            sample_data_path = Path(__file__).parent.parent.parent / "sample_data"
-        
+        sample_data_path = Path(sample_data_path)
         if not sample_data_path.exists():
             logger.warning(f"Sample data directory not found: {sample_data_path}")
             return
 
-        # Get database session
-        db = next(get_db())
-        
-        # Initialize services
-        embedding_service = EmbeddingService()
-        chunking_service = ChunkingService()
-        storage_service = DocumentStorageService(db)
-        vector_store = VectorStore(db, embedding_service)
-
-        # Get all PDF files
-        pdf_files = list(sample_data_path.glob("*.pdf"))
-        
-        if not pdf_files:
-            logger.warning(f"No PDF files found in {sample_data_path}")
-            return
-
-        logger.info(f"Found {len(pdf_files)} PDF files to process")
-
-        # Process each PDF
-        for pdf_file in pdf_files:
-            filename = pdf_file.name
+        async with async_sessionmaker() as db_session:
+            from app.db.session import _session
+            _session.set(db_session)
             
-            # Check if document already processed
-            if storage_service.document_exists(filename):
-                logger.info(f"Document {filename} already processed, skipping...")
-                continue
-
             try:
-                logger.info(f"Processing {filename}...")
+                # Initialize services (they'll use session from context)
+                embedding_service = EmbeddingService()
+                chunking_service = ChunkingService()
+                storage_service = DocumentStorageService()
+                vector_store = VectorStore(embedding_service)
+
+                # Get all PDF files
+                pdf_files = list(sample_data_path.glob("*.pdf"))
                 
-                # Extract text from PDF
-                text = extract_text_from_pdf(pdf_file)
-                
-                if not text or not text.strip():
-                    logger.warning(f"No text extracted from {filename}, skipping...")
-                    continue
+                if not pdf_files:
+                    logger.warning(f"No PDF files found in {sample_data_path}")
+                    return
 
-                # Chunk the document
-                chunks_data = chunking_service.chunk_document(
-                    text,
-                    metadata={"source_file": filename}
-                )
+                logger.info(f"Found {len(pdf_files)} PDF files to process")
 
-                if not chunks_data:
-                    logger.warning(f"No chunks created for {filename}, skipping...")
-                    continue
-
-                # Store document and chunks
-                document_id = storage_service.store_document(
-                    filename=filename,
-                    file_path=str(pdf_file),
-                    chunks=chunks_data
-                )
-
-                # Generate embeddings for chunks
-                logger.info(f"Generating embeddings for {len(chunks_data)} chunks...")
-                chunk_objects = storage_service.get_chunks_by_document(document_id)
-                
-                for chunk_obj, chunk_data in zip(chunk_objects, chunks_data):
-                    try:
-                        # Generate embedding
-                        embedding = embedding_service.generate_embedding(chunk_data["text"])
-                        
-                        # Store embedding
-                        vector_store.add_embedding(
-                            chunk_id=chunk_obj.id,
-                            embedding=embedding,
-                            model_name=embedding_service.model
-                        )
-                    except Exception as e:
-                        logger.error(f"Error generating embedding for chunk {chunk_obj.id}: {e}")
+                # Process each PDF
+                for pdf_file in pdf_files:
+                    filename = pdf_file.name
+                    
+                    # Check if document already processed
+                    if await storage_service.document_exists(filename):
+                        logger.info(f"Document {filename} already processed, skipping...")
                         continue
 
-                logger.info(f"Successfully processed {filename} with {len(chunks_data)} chunks")
+                    try:
+                        logger.info(f"Processing {filename}...")
+                        
+                        # Extract text from PDF
+                        text = extract_text_from_pdf(pdf_file)
+                        
+                        if not text or not text.strip():
+                            logger.warning(f"No text extracted from {filename}, skipping...")
+                            continue
 
+                        # Chunk the document
+                        chunks_data = chunking_service.chunk_document(
+                            text,
+                            metadata={"source_file": filename}
+                        )
+
+                        if not chunks_data:
+                            logger.warning(f"No chunks created for {filename}, skipping...")
+                            continue
+
+                        # Store document and chunks
+                        document_id = await storage_service.store_document(
+                            filename=filename,
+                            file_path=str(pdf_file),
+                            chunks=chunks_data
+                        )
+
+                        # Generate embeddings for chunks
+                        logger.info(f"Generating embeddings for {len(chunks_data)} chunks...")
+                        chunk_objects = await storage_service.get_chunks_by_document(document_id)
+                        
+                        for chunk_obj, chunk_data in zip(chunk_objects, chunks_data):
+                            try:
+                                # Generate embedding
+                                embedding = embedding_service.generate_embedding(chunk_data["text"])
+                                
+                                # Store embedding
+                                await vector_store.add_embedding(
+                                    chunk_id=chunk_obj.id,
+                                    embedding=embedding,
+                                    model_name=embedding_service.model
+                                )
+                            except Exception as e:
+                                logger.error(f"Error generating embedding for chunk {chunk_obj.id}: {e}")
+                                continue
+
+                        logger.info(f"Successfully processed {filename} with {len(chunks_data)} chunks")
+
+                    except Exception as e:
+                        logger.error(f"Error processing {filename}: {e}", exc_info=True)
+                        continue
+
+                # Clear vector store cache to reload with new embeddings
+                vector_store.clear_cache()
+                logger.info("Document processing completed")
+                
+                # Commit all changes
+                await db_session.commit()
             except Exception as e:
-                logger.error(f"Error processing {filename}: {e}", exc_info=True)
-                continue
-
-        # Clear vector store cache to reload with new embeddings
-        vector_store.clear_cache()
-        logger.info("Document processing completed")
-
+                logger.error(f"Error in document processing: {e}", exc_info=True)
+                await db_session.rollback()
+                raise
+            
     except Exception as e:
         logger.error(f"Error in document processing: {e}", exc_info=True)
 

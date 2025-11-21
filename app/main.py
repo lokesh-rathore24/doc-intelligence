@@ -11,6 +11,7 @@ load_dotenv()
 
 from app.api.routes import router
 from app.db.database import init_db
+from app.middlewares.sql_middleware import SQLAlchemyMiddleware
 from app.services.document_processor import process_sample_documents
 
 # Configure logging
@@ -25,10 +26,10 @@ async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
     # Startup
     logger.info("Initializing database...")
-    init_db()
+    await init_db()
 
     logger.info("Processing documents from sample_data folder...")
-    process_sample_documents()
+    await process_sample_documents("./sample_data")
 
     yield
 
@@ -42,6 +43,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# Add SQLAlchemy middleware first (before CORS)
+app.add_middleware(SQLAlchemyMiddleware)
 
 app.add_middleware(
     CORSMiddleware,

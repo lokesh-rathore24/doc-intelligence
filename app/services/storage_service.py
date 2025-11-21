@@ -3,9 +3,10 @@ import uuid
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy import select
 
 from app.db.models import Chunk, Conversation, Document, Message
+from app.db.session import session, transactional
 
 logger = logging.getLogger(__name__)
 
@@ -13,16 +14,15 @@ logger = logging.getLogger(__name__)
 class DocumentStorageService:
     """Service for storing and retrieving documents and chunks."""
 
-    def __init__(self, db: Session):
+    def __init__(self):
         """
         Initialize the document storage service.
-
-        Args:
-            db: Database session
+        Uses session from context (set by middleware).
         """
-        self.db = db
+        pass
 
-    def store_document(
+    @transactional
+    async def store_document(
         self, filename: str, file_path: str, chunks: List[Dict], metadata: Dict = None
     ) -> str:
         """
@@ -46,7 +46,7 @@ class DocumentStorageService:
             meta_data=metadata or {},
         )
 
-        self.db.add(document)
+        session.add(document)
 
         # Store chunks
         for idx, chunk_data in enumerate(chunks):
@@ -58,18 +58,12 @@ class DocumentStorageService:
                 chunk_index=idx,
                 meta_data=chunk_data.get("metadata", {}),
             )
-            self.db.add(chunk)
+            session.add(chunk)
 
-        try:
-            self.db.commit()
-            logger.info(f"Stored document {filename} with {len(chunks)} chunks")
-            return document_id
-        except Exception as e:
-            self.db.rollback()
-            logger.error(f"Error storing document {filename}: {e}")
-            raise
+        logger.info(f"Stored document {filename} with {len(chunks)} chunks")
+        return document_id
 
-    def get_document(self, document_id: str) -> Optional[Document]:
+    async def get_document(self, document_id: str) -> Optional[Document]:
         """
         Retrieve a document by ID.
 
@@ -79,18 +73,22 @@ class DocumentStorageService:
         Returns:
             Document object or None if not found
         """
-        return self.db.query(Document).filter(Document.id == document_id).first()
+        result = await session.execute(
+            select(Document).filter(Document.id == document_id)
+        )
+        return result.scalar_one_or_none()
 
-    def get_all_documents(self) -> List[Document]:
+    async def get_all_documents(self) -> List[Document]:
         """
         Retrieve all documents.
 
         Returns:
             List of Document objects
         """
-        return self.db.query(Document).all()
+        result = await session.execute(select(Document))
+        return list(result.scalars().all())
 
-    def get_chunks_by_document(self, document_id: str) -> List[Chunk]:
+    async def get_chunks_by_document(self, document_id: str) -> List[Chunk]:
         """
         Get all chunks for a document.
 
@@ -100,14 +98,14 @@ class DocumentStorageService:
         Returns:
             List of Chunk objects
         """
-        return (
-            self.db.query(Chunk)
+        result = await session.execute(
+            select(Chunk)
             .filter(Chunk.document_id == document_id)
             .order_by(Chunk.chunk_index)
-            .all()
         )
+        return list(result.scalars().all())
 
-    def get_chunk(self, chunk_id: str) -> Optional[Chunk]:
+    async def get_chunk(self, chunk_id: str) -> Optional[Chunk]:
         """
         Get a chunk by ID.
 
@@ -117,7 +115,10 @@ class DocumentStorageService:
         Returns:
             Chunk object or None if not found
         """
-        return self.db.query(Chunk).filter(Chunk.id == chunk_id).first()
+        result = await session.execute(
+            select(Chunk).filter(Chunk.id == chunk_id)
+        )
+        return result.scalar_one_or_none()
 
     def store_embedding(self, chunk_id: str, embedding: List[float], model_name: str):
         """
@@ -136,7 +137,8 @@ class DocumentStorageService:
             "store_embedding should be called through VectorStore, not directly"
         )
 
-    def create_conversation(self, metadata: Dict = None) -> str:
+    @transactional
+    async def create_conversation(self, metadata: Dict = None) -> str:
         """
         Create a new conversation.
 
@@ -150,17 +152,11 @@ class DocumentStorageService:
 
         conversation = Conversation(id=conversation_id, meta_data=metadata or {})
 
-        self.db.add(conversation)
-        try:
-            self.db.commit()
-            logger.info(f"Created conversation {conversation_id}")
-            return conversation_id
-        except Exception as e:
-            self.db.rollback()
-            logger.error(f"Error creating conversation: {e}")
-            raise
+        session.add(conversation)
+        logger.info(f"Created conversation {conversation_id}")
+        return conversation_id
 
-    def get_conversation(self, conversation_id: str) -> Optional[Conversation]:
+    async def get_conversation(self, conversation_id: str) -> Optional[Conversation]:
         """
         Get a conversation by ID.
 
@@ -170,13 +166,13 @@ class DocumentStorageService:
         Returns:
             Conversation object or None if not found
         """
-        return (
-            self.db.query(Conversation)
-            .filter(Conversation.id == conversation_id)
-            .first()
+        result = await session.execute(
+            select(Conversation).filter(Conversation.id == conversation_id)
         )
+        return result.scalar_one_or_none()
 
-    def add_message(
+    @transactional
+    async def add_message(
         self, conversation_id: str, role: str, content: str, metadata: Dict = None
     ) -> str:
         """
@@ -201,22 +197,16 @@ class DocumentStorageService:
             meta_data=metadata or {},
         )
 
-        self.db.add(message)
+        session.add(message)
 
         # Update conversation's updated_at timestamp
-        conversation = self.get_conversation(conversation_id)
+        conversation = await self.get_conversation(conversation_id)
         if conversation:
             conversation.updated_at = datetime.utcnow()
 
-        try:
-            self.db.commit()
-            return message_id
-        except Exception as e:
-            self.db.rollback()
-            logger.error(f"Error adding message to conversation {conversation_id}: {e}")
-            raise
+        return message_id
 
-    def get_conversation_messages(
+    async def get_conversation_messages(
         self, conversation_id: str, limit: Optional[int] = None
     ) -> List[Message]:
         """
@@ -230,18 +220,18 @@ class DocumentStorageService:
             List of Message objects ordered by created_at
         """
         query = (
-            self.db.query(Message)
+            select(Message)
             .filter(Message.conversation_id == conversation_id)
             .order_by(Message.created_at)
         )
 
         if limit:
-            # Get most recent N messages
-            return query.limit(limit).all()
+            query = query.limit(limit)
 
-        return query.all()
+        result = await session.execute(query)
+        return list(result.scalars().all())
 
-    def document_exists(self, filename: str) -> bool:
+    async def document_exists(self, filename: str) -> bool:
         """
         Check if a document with the given filename already exists.
 
@@ -251,7 +241,7 @@ class DocumentStorageService:
         Returns:
             True if document exists, False otherwise
         """
-        return (
-            self.db.query(Document).filter(Document.filename == filename).first()
-            is not None
+        result = await session.execute(
+            select(Document).filter(Document.filename == filename)
         )
+        return result.scalar_one_or_none() is not None
