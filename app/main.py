@@ -6,13 +6,14 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-# Load environment variables from .env file
-load_dotenv()
-
 from app.api.routes import router
 from app.db.database import init_db
 from app.middlewares.sql_middleware import SQLAlchemyMiddleware
-from app.services.document_processor import process_sample_documents
+from app.services.document_processor import DocumentProcessor
+
+# Load environment variables from .env file
+load_dotenv()
+
 
 # Configure logging
 logging.basicConfig(
@@ -29,7 +30,7 @@ async def lifespan(app: FastAPI):
     await init_db()
 
     logger.info("Processing documents from sample_data folder...")
-    await process_sample_documents("./sample_data")
+    await DocumentProcessor().process_sample_documents("./sample_data")
 
     yield
 

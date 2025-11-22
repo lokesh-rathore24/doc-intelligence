@@ -1,3 +1,5 @@
+"""Retrieval-Augmented Generation service: retrieves relevant context and generates responses using LLM."""
+
 import logging
 import os
 import time
@@ -33,8 +35,6 @@ from app.services.embedding_service import EmbeddingService
 from app.services.storage_service import DocumentStorageService
 
 logger = logging.getLogger(__name__)
-
-"""Retrieval-Augmented Generation service: retrieves relevant context and generates responses using LLM."""
 
 
 class RAGService:
