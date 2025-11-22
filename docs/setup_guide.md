@@ -7,14 +7,12 @@
 
 ### Installation
 
-1. **Clone the repository** (if not already done)
-
-2. **Install dependencies:**
+1. **Install dependencies:**
    ```bash
    pip install -r requirements.txt
    ```
 
-3. **Set environment variables:**
+2. **Set environment variables:**
    Create a `.env` file in the project root:
    ```bash
    OPENAI_API_KEY=your_openai_api_key_here
@@ -25,7 +23,7 @@
    export OPENAI_API_KEY=your_openai_api_key_here
    ```
 
-4. **Run the application:**
+3. **Run the application:**
    ```bash
    python -m app.main
    ```
@@ -35,7 +33,7 @@
    uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
    ```
 
-5. **Access the API:**
+4. **Access the API:**
    - API Documentation: http://localhost:8000/docs
    - Health Check: http://localhost:8000/health
 
