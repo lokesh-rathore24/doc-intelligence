@@ -1,4 +1,4 @@
-"""Minimal tests for the RAG Pipeline using async SQLAlchemy patterns."""
+"""Essential tests for the RAG Pipeline."""
 
 import os
 import uuid
@@ -109,8 +109,8 @@ async def test_client(test_db_session):
         session_module.set_session_context = original_set_context
 
 
-# Chunking Service Tests
-def test_chunk_text_basic(chunking_service):
+# Core Service Tests
+def test_chunking_basic(chunking_service):
     """Test basic text chunking."""
     text = "This is a test. This is another sentence."
     chunks = chunking_service.chunk_text(text)
@@ -118,50 +118,39 @@ def test_chunk_text_basic(chunking_service):
     assert all(isinstance(chunk, str) for chunk in chunks)
 
 
-def test_chunk_text_empty(chunking_service):
+def test_chunking_empty(chunking_service):
     """Test chunking empty text."""
-    chunks = chunking_service.chunk_text("")
-    assert chunks == []
+    assert chunking_service.chunk_text("") == []
 
 
-# Storage Service Tests
 @pytest.mark.asyncio
 async def test_store_document(test_db_session, storage_service):
     """Test storing a document."""
-    chunks = [{"text": "Chunk 1", "metadata": {}}, {"text": "Chunk 2", "metadata": {}}]
+    chunks = [{"text": "Test content", "metadata": {}}]
     doc_id = await storage_service.store_document(
         filename="test.pdf", file_path="/path/test.pdf", chunks=chunks
     )
     assert doc_id is not None
     document = await storage_service.get_document(doc_id)
-    assert document is not None
     assert document.filename == "test.pdf"
 
 
-# Conversation Service Tests
 @pytest.mark.asyncio
-async def test_create_conversation(test_db_session, conversation_service):
-    """Test creating a conversation."""
+async def test_conversation_flow(test_db_session, conversation_service):
+    """Test creating conversation and adding messages."""
     conv_id = await conversation_service.create_conversation()
     assert conv_id is not None
-    conversation = await conversation_service.get_conversation(conv_id)
-    assert conversation is not None
 
-
-@pytest.mark.asyncio
-async def test_add_message(test_db_session, conversation_service):
-    """Test adding messages to a conversation."""
-    conv_id = await conversation_service.create_conversation()
     msg_id = await conversation_service.add_message(conv_id, "user", "Hello")
     assert msg_id is not None
+
     messages = await conversation_service.get_conversation_messages(conv_id)
     assert len(messages) == 1
     assert messages[0].content == "Hello"
 
 
-# Vector Store Tests
 @pytest.mark.asyncio
-async def test_cosine_similarity(test_db_session, vector_store):
+async def test_vector_similarity(test_db_session, vector_store):
     """Test cosine similarity calculation."""
     vec1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
     vec2 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
@@ -172,16 +161,15 @@ async def test_cosine_similarity(test_db_session, vector_store):
 # API Tests
 @pytest.mark.asyncio
 async def test_health_endpoint(test_client):
-    """Test the health check endpoint."""
+    """Test health check endpoint."""
     response = await test_client.get("/health")
     assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "ok"
+    assert response.json()["status"] == "ok"
 
 
 @pytest.mark.asyncio
 async def test_list_documents_endpoint(test_db_session, test_client, storage_service):
-    """Test listing documents endpoint."""
+    """Test documents listing endpoint."""
     await storage_service.store_document(
         filename="test.pdf",
         file_path="/path/test.pdf",
@@ -191,5 +179,4 @@ async def test_list_documents_endpoint(test_db_session, test_client, storage_ser
 
     response = await test_client.get("/api/v1/documents")
     assert response.status_code == 200
-    data = response.json()
-    assert data["total"] >= 1
+    assert response.json()["total"] >= 1

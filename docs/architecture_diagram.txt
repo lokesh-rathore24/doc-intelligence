@@ -1,112 +1,99 @@
-RAG Pipeline Architecture Diagram
-==================================
+RAG Pipeline Backend Architecture
+=================================
 
 ┌─────────────────────────────────────────────────────────────────┐
-│                         Client Application                        │
+│                         Client                                   │
 └────────────────────────────┬────────────────────────────────────┘
                               │
-                              │ HTTP/REST
+                              │ HTTP/REST API
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                      FastAPI Application                         │
+│                      FastAPI Backend                             │
 │  ┌──────────────────────────────────────────────────────────┐   │
-│  │                    API Routes Layer                       │   │
+│  │                    API Layer                              │   │
 │  │  POST /api/v1/chat                                        │   │
-│  │  GET  /api/v1/conversations/{id}                          │   │
 │  │  GET  /api/v1/documents                                   │   │
 │  │  POST /api/v1/search                                      │   │
+│  │  GET  /health                                             │   │
 │  └──────────────┬───────────────────────────────────────────┘   │
 │                 │                                                │
 │                 ▼                                                │
 │  ┌──────────────────────────────────────────────────────────┐   │
-│  │                    Service Layer                          │   │
+│  │                  Service Layer                            │   │
 │  │                                                           │   │
 │  │  ┌────────────────┐  ┌────────────────┐                  │   │
 │  │  │ RAG Service    │  │ Storage Service│                  │   │
-│  │  │                │  │                │                  │   │
 │  │  │ - chat()       │  │ - store_doc()  │                  │   │
-│  │  │ - retrieve()   │  │ - get_doc()    │                  │   │
+│  │  │ - retrieve()   │  │ - get_chunks() │                  │   │
 │  │  │ - generate()   │  │ - conversations│                  │   │
 │  │  └──────┬─────────┘  └──────┬─────────┘                  │   │
 │  │         │                    │                             │   │
-│  │         │                    │                             │   │
-│  │  ┌──────▼─────────┐  ┌──────▼─────────┐                  │   │
+│  │         ▼                    ▼                             │   │
+│  │  ┌────────────────┐  ┌────────────────┐                  │   │
 │  │  │ Embedding      │  │ Chunking        │                  │   │
 │  │  │ Service        │  │ Service         │                  │   │
-│  │  │                │  │                │                  │   │
 │  │  │ - generate()   │  │ - chunk_text() │                  │   │
 │  │  └──────┬─────────┘  └────────────────┘                  │   │
 │  │         │                                                  │   │
 │  │         ▼                                                  │   │
 │  │  ┌──────────────────────────────────────────┐             │   │
-│  │  │         Vector Store                      │             │   │
-│  │  │                                          │             │   │
-│  │  │ - search() (cosine similarity)          │             │   │
+│  │  │            Vector Store                   │             │   │
+│  │  │ - search() (similarity)                  │             │   │
 │  │  │ - add_embedding()                        │             │   │
 │  │  └──────────────────────────────────────────┘             │   │
 │  └───────────────────────────────────────────────────────────┘   │
 └────────────────────────────┬─────────────────────────────────────┘
                               │
-                              │ SQLAlchemy ORM
+                              │ SQLAlchemy
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                    SQLite Database                               │
+│                       SQLite Database                           │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐        │
-│  │  documents    │  │   chunks     │  │  embeddings  │        │
-│  │               │  │              │  │              │        │
-│  │ - id          │  │ - id         │  │ - id         │        │
-│  │ - filename    │  │ - document_id│  │ - chunk_id   │        │
-│  │ - file_path   │  │ - text       │  │ - vector     │        │
-│  │ - metadata    │  │ - index      │  │ - model_name │        │
-│  └──────┬────────┘  └──────┬───────┘  └──────┬───────┘        │
-│         │                  │                  │                │
-│         └──────────────────┴──────────────────┘                │
+│  │  documents    │  │    chunks    │  │  embeddings  │        │
+│  │ - id          │  │ - id         │  │ - chunk_id   │        │
+│  │ - filename    │  │ - document_id│  │ - embedding  │        │
+│  │ - file_path   │  │ - text       │  │ - model_name │        │
+│  └──────────────┘  └──────────────┘  └──────────────┘        │
 │                                                                 │
 │  ┌──────────────┐  ┌──────────────┐                           │
 │  │ conversations│  │   messages    │                           │
-│  │              │  │               │                           │
 │  │ - id         │  │ - id          │                           │
 │  │ - created_at │  │ - conv_id     │                           │
-│  │ - updated_at │  │ - role        │                           │
-│  │              │  │ - content     │                           │
-│  └──────┬───────┘  └──────┬────────┘                           │
-│         │                 │                                    │
-│         └─────────────────┘                                    │
+│  └──────────────┘  │ - role        │                           │
+│                     │ - content     │                           │
+│                     └──────────────┘                           │
 └─────────────────────────────────────────────────────────────────┘
                               │
                               │ API Calls
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                    External Services                             │
+│                     External APIs                               │
 │  ┌──────────────────────────────────────────────────────────┐   │
-│  │              OpenAI API                                    │   │
-│  │  - Embeddings API (text-embedding-3-small)                 │   │
-│  │  - Chat Completions API (gpt-3.5-turbo)                  │   │
+│  │                    OpenAI API                              │   │
+│  │  - Embeddings (text-embedding-3-small)                    │   │
+│  │  - Chat Completions (gpt-3.5-turbo)                      │   │
 │  └──────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────┘
 
-Data Flow for Chat Request:
-────────────────────────────
+Data Flow:
+──────────
 
 1. User Query → POST /api/v1/chat
-2. RAG Service receives query
-3. Embedding Service generates query embedding
-4. Vector Store performs similarity search
-5. Storage Service retrieves chunk details
-6. RAG Service builds prompt with context + history
-7. OpenAI Chat API generates response
-8. Storage Service saves conversation
-9. API returns response with sources
+2. RAG Service:
+   - Generate query embedding (OpenAI)
+   - Search similar chunks (Vector Store)
+   - Build context with retrieved chunks
+3. Generate response (OpenAI Chat API)
+4. Save conversation and return response
 
-Startup Processing:
-───────────────────
+Document Processing (Startup):
+─────────────────────────────
 
-1. Application starts
-2. Database initialized (create tables)
-3. For each PDF in sample_data/:
-   a. Extract text (pdfplumber/PyPDF2)
-   b. Chunk text (ChunkingService)
-   c. Generate embeddings (EmbeddingService → OpenAI)
-   d. Store in database (StorageService + VectorStore)
-4. Embeddings loaded into memory cache
-5. API ready to serve requests
+1. Initialize database
+2. Process PDFs from sample_data/:
+   - Extract text (pdfplumber/PyPDF2)
+   - Chunk text
+   - Generate embeddings
+   - Store in database
+3. Load embeddings in cache for search
+4. API ready

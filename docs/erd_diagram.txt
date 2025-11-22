@@ -8,7 +8,7 @@ Entity Relationship Diagram (ERD)
 │    │ filename        │ String (indexed)                          │
 │    │ file_path       │ String                                    │
 │    │ uploaded_at     │ DateTime                                  │
-│    │ metadata        │ JSON                                      │
+│    │ meta_data       │ JSON                                   │
 └────┼────────────────────────────────────────────────────────────┘
      │
      │ 1
@@ -23,12 +23,12 @@ Entity Relationship Diagram (ERD)
 │ FK │ document_id     │ String → documents.id (CASCADE DELETE)   │
 │    │ text            │ Text                                      │
 │    │ chunk_index     │ Integer                                   │
-│    │ metadata        │ JSON                                      │
+│    │ meta_data       │ JSON                                      │
 │    │ created_at      │ DateTime                                  │
 │                                                                  │
 │ Indexes:                                                         │
 │   - document_id                                                  │
-│   - (document_id, chunk_index) composite                         │
+│   - idx_chunk_document_index (document_id, chunk_index)         │
 └────┼────────────────────────────────────────────────────────────┘
      │
      │ 1
@@ -56,7 +56,7 @@ Entity Relationship Diagram (ERD)
 │ PK │ id              │ String                                    │
 │    │ created_at      │ DateTime                                  │
 │    │ updated_at      │ DateTime                                  │
-│    │ metadata        │ JSON                                      │
+│    │ meta_data       │ JSON                                      │
 └────┼────────────────────────────────────────────────────────────┘
      │
      │ 1
@@ -72,11 +72,11 @@ Entity Relationship Diagram (ERD)
 │    │ role            │ String ('user', 'assistant', 'system')   │
 │    │ content         │ Text                                      │
 │    │ created_at      │ DateTime                                  │
-│    │ metadata        │ JSON                                      │
+│    │ meta_data       │ JSON                                      │
 │                                                                  │
 │ Indexes:                                                         │
 │   - conversation_id                                              │
-│   - (conversation_id, created_at) composite                     │
+│   - idx_message_conversation_created (conversation_id, created_at) │
 └──────────────────────────────────────────────────────────────────┘
 
 Relationships:
