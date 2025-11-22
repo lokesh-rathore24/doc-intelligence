@@ -12,6 +12,43 @@ from app.constants import (
 
 logger = logging.getLogger(__name__)
 
+"""
+Chunking Logic Flow:
+
+1. TEXT NORMALIZATION:
+   - Remove extra whitespace and tabs (replace with single space)
+2. PARAGRAPH SPLITTING:
+   - Split text by single newlines (\n) to create paragraphs
+
+3. CHUNK BUILDING:
+   For each paragraph:
+
+   3.1. LARGE PARAGRAPH HANDLING (if paragraph > chunk_size):
+        - Split paragraph into sentences using [.!?]+\\s+ pattern
+        - For each sentence:
+          * Check if adding sentence would exceed chunk_size
+          * If yes: save current chunk, start new chunk with overlap
+          * If no: add sentence to current chunk with space separator
+
+   3.2. NORMAL PARAGRAPH HANDLING (if paragraph <= chunk_size):
+        - Check if adding paragraph would exceed chunk_size
+        - If yes: save current chunk, start new chunk with overlap
+        - If no: add paragraph to current chunk with \n\n separator
+
+4. OVERLAP MANAGEMENT:
+   - When starting new chunk, get overlap_size characters from previous chunk
+   - Add overlap text to new chunk with appropriate separator
+   - Use space separator for single words, \n\n for paragraphs
+
+5. POST-PROCESSING:
+   - Merge small chunks (< min_chunk_size) with next chunk if possible
+   - Split oversized chunks (> chunk_size) using hard split
+   - Hard split finds word boundaries (spaces) as break points
+   - Apply overlap when hard splitting
+
+Result: List of text chunks with proper boundaries and overlap
+"""
+
 
 class ChunkingService:
     """Service for splitting text into chunks with overlap, preserving document structure."""
@@ -44,15 +81,6 @@ class ChunkingService:
         self.min_chunk_size = min_chunk_size
 
     def _normalize_text(self, text: str) -> str:
-        """
-        Normalize text while preserving structure.
-
-        Args:
-            text: Raw text to normalize
-
-        Returns:
-            Normalized text
-        """
         # Replace multiple whitespace with single space, but preserve newlines for paragraphs
         text = re.sub(r"[ \t]+", " ", text)
         # Normalize newlines (keep double newlines as paragraph breaks)
@@ -61,88 +89,166 @@ class ChunkingService:
         return text.strip()
 
     def _split_into_paragraphs(self, text: str) -> List[str]:
-        """
-        Split text into paragraphs while preserving structure.
-
-        Args:
-            text: Text to split
-
-        Returns:
-            List of paragraphs
-        """
-        # Split by double newlines or single newline followed by capital letter (likely new paragraph)
-        paragraphs = re.split(r"\n\s*\n+", text)
-
-        # Also split on single newline if followed by what looks like a new paragraph
-        # (capital letter, number, or bullet point)
-        refined_paragraphs = []
-        for para in paragraphs:
-            para = para.strip()
-            if not para:
-                continue
-
-            # Check if paragraph contains multiple logical sections
-            # Split on newline followed by capital letter or number (likely new section)
-            sub_paras = re.split(r"\n(?=[A-Z0-9•\-\*])", para)
-            refined_paragraphs.extend([p.strip() for p in sub_paras if p.strip()])
-
-        return refined_paragraphs
+        """Split text into paragraphs by single newlines."""
+        return [p.strip() for p in text.split("\n") if p.strip()] if text else []
 
     def _split_into_sentences(self, text: str) -> List[str]:
-        """
-        Split text into sentences, handling edge cases.
+        """Split text into sentences."""
+        if not text:
+            return []
 
-        Args:
-            text: Text to split
+        # Simple sentence splitting on periods, exclamation marks, and question marks
+        # followed by whitespace or end of string
+        sentences = re.split(r"[.!?]+\s+", text)
 
-        Returns:
-            List of sentences
-        """
-        # Pattern to split sentences, but avoid splitting on:
-        # - Abbreviations (Mr., Dr., etc.)
-        # - Decimals (3.14)
-        # - URLs (www.example.com)
-        # - Email addresses
+        # Clean up and filter out empty sentences
+        result = []
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if sentence:
+                result.append(sentence)
 
-        # Common abbreviations that shouldn't end sentences
-        abbreviations = r"\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|Inc|Ltd|Corp|Co|etc|vs|e\.g|i\.e|cf|al|et|al)\b\."
+        return result
 
-        # Replace abbreviations temporarily
-        text = re.sub(
-            abbreviations, lambda m: m.group(0).replace(".", "<ABBREV>"), text
+    def _add_current_chunk_if_exists(
+        self, chunks: List[str], current_chunk: str
+    ) -> None:
+        """Add current chunk to chunks list if it has content."""
+        if current_chunk.strip():
+            chunks.append(current_chunk.strip())
+
+    def _process_large_paragraph(
+        self, para: str, chunks: List[str], current_chunk: str
+    ) -> str:
+        """Process a paragraph that's too large for a single chunk."""
+        sentences = self._split_into_sentences(para)
+
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+
+            # Check if adding sentence would exceed chunk size
+            would_exceed_size = (
+                current_chunk
+                and len(current_chunk) + len(sentence) + 1 > self.chunk_size
+            )
+
+            if would_exceed_size:
+                chunks.append(current_chunk.strip())
+                current_chunk = self._start_new_chunk_with_overlap(chunks, sentence)
+            else:
+                current_chunk = self._add_text_to_chunk(current_chunk, sentence, " ")
+
+        return current_chunk
+
+    def _process_normal_paragraph(
+        self, para: str, chunks: List[str], current_chunk: str
+    ) -> str:
+        """Process a normal-sized paragraph."""
+        # Check if adding paragraph would exceed chunk size
+        would_exceed_size = (
+            current_chunk and len(current_chunk) + len(para) + 2 > self.chunk_size
         )
 
-        # Split on sentence endings
-        sentences = re.split(r"([.!?]+[\s\n]+)", text)
+        if would_exceed_size:
+            chunks.append(current_chunk.strip())
+            return self._start_new_chunk_with_overlap(chunks, para)
+        else:
+            return self._add_text_to_chunk(current_chunk, para, "\n\n")
 
-        # Recombine sentences with their punctuation
-        combined = []
-        for i in range(0, len(sentences) - 1, 2):
-            if i + 1 < len(sentences):
-                sent = sentences[i] + sentences[i + 1]
+    def _start_new_chunk_with_overlap(self, chunks: List[str], new_text: str) -> str:
+        """Start a new chunk with overlap from previous chunk if configured."""
+        if self.chunk_overlap > 0 and chunks:
+            overlap_text = self._get_overlap_text(chunks[-1], self.chunk_overlap)
+            # If overlap text is found, add it to the new text with a separator
+            # The separator is a space if the new text is a single word, otherwise double newline
+            if overlap_text:
+                separator = " " if len(new_text.split()) == 1 else "\n\n"
+                return overlap_text + separator + new_text
+        return new_text
+
+    def _add_text_to_chunk(
+        self, current_chunk: str, new_text: str, separator: str
+    ) -> str:
+        """Add text to current chunk with appropriate separator."""
+        if current_chunk:
+            return current_chunk + separator + new_text
+        return new_text
+
+    def _get_overlap_text(self, chunk: str, overlap_size: int) -> str:
+        """Get overlap text from the end of a chunk."""
+        if len(chunk) <= overlap_size:
+            return chunk
+        return chunk[-overlap_size:].strip()
+
+    def _post_process_chunks(self, chunks: List[str]) -> List[str]:
+        """Post-process chunks: merge small ones, split large ones."""
+        if not chunks:
+            return []
+
+        result = []
+        i = 0
+
+        while i < len(chunks):
+            chunk = chunks[i].strip()
+            if not chunk:
+                i += 1
+                continue
+
+            # If chunk is too large, split it
+            if len(chunk) > self.chunk_size:
+                result.extend(self._hard_split(chunk))
+                i += 1
+            # If chunk is too small, try to merge with next chunk
+            elif len(chunk) < self.min_chunk_size and i < len(chunks) - 1:
+                next_chunk = chunks[i + 1].strip()
+                merged = chunk + "\n\n" + next_chunk
+
+                if len(merged) <= self.chunk_size:
+                    result.append(merged)
+                    i += 2  # Skip both chunks since we merged them
+                else:
+                    result.append(chunk)  # Can't merge, add as-is
+                    i += 1
             else:
-                sent = sentences[i]
-            # Restore abbreviations
-            sent = sent.replace("<ABBREV>", ".")
-            combined.append(sent.strip())
+                result.append(chunk)
+                i += 1
 
-        if len(sentences) % 2 == 1:
-            sent = sentences[-1].replace("<ABBREV>", ".")
-            if sent.strip():
-                combined.append(sent.strip())
+        return result
 
-        return [s for s in combined if s]
+    def _hard_split(self, text: str) -> List[str]:
+        """Split text when it's too large for a single chunk."""
+        if len(text) <= self.chunk_size:
+            return [text.strip()]
+
+        chunks = []
+        start = 0
+
+        while start < len(text):
+            # Get chunk of max size
+            end = start + self.chunk_size
+            if end >= len(text):
+                chunks.append(text[start:].strip())
+                break
+
+            # Find best break point (prefer spaces)
+            chunk_text = text[start:end]
+            last_space = chunk_text.rfind(" ")
+            if last_space > 0:
+                end = start + last_space
+
+            chunk = text[start:end].strip()
+            if chunk:
+                chunks.append(chunk)
+
+            # Move to next chunk with overlap
+            start = end - self.chunk_overlap if self.chunk_overlap > 0 else end
+
+        return chunks
 
     def chunk_text(self, text: str) -> List[str]:
-        """
-        Split text into chunks preserving sentence and paragraph boundaries.
-
-        Args:
-            text: Text to chunk
-
-        Returns:
-            List of text chunks
-        """
+        """Split text into chunks preserving sentence and paragraph boundaries."""
         if not text or not text.strip():
             return []
 
@@ -160,220 +266,23 @@ class ChunkingService:
             if not para:
                 continue
 
-            # If paragraph alone exceeds chunk size, split it by sentences
+            # Handle large paragraphs by splitting into sentences
             if len(para) > self.chunk_size:
-                # Process current chunk first if it exists
-                if current_chunk:
-                    chunks.append(current_chunk.strip())
-                    current_chunk = ""
-
-                # Split large paragraph by sentences
-                sentences = self._split_into_sentences(para)
-                for sentence in sentences:
-                    sentence = sentence.strip()
-                    if not sentence:
-                        continue
-
-                    # If adding sentence would exceed chunk size
-                    if (
-                        current_chunk
-                        and len(current_chunk) + len(sentence) + 1 > self.chunk_size
-                    ):
-                        chunks.append(current_chunk.strip())
-
-                        # Start new chunk with overlap
-                        if self.chunk_overlap > 0 and chunks:
-                            overlap_text = self._get_overlap_text(
-                                chunks[-1], self.chunk_overlap
-                            )
-                            current_chunk = (
-                                overlap_text + " " + sentence
-                                if overlap_text
-                                else sentence
-                            )
-                        else:
-                            current_chunk = sentence
-                    else:
-                        # Add sentence to current chunk
-                        current_chunk = (
-                            current_chunk + " " + sentence
-                            if current_chunk
-                            else sentence
-                        )
-            else:
-                # Check if adding this paragraph would exceed chunk size
-                if (
-                    current_chunk
-                    and len(current_chunk) + len(para) + 2 > self.chunk_size
-                ):
-                    chunks.append(current_chunk.strip())
-
-                    # Start new chunk with overlap
-                    if self.chunk_overlap > 0 and chunks:
-                        overlap_text = self._get_overlap_text(
-                            chunks[-1], self.chunk_overlap
-                        )
-                        current_chunk = (
-                            overlap_text + "\n\n" + para if overlap_text else para
-                        )
-                    else:
-                        current_chunk = para
-                else:
-                    # Add paragraph to current chunk
-                    if current_chunk:
-                        current_chunk += "\n\n" + para
-                    else:
-                        current_chunk = para
-
-        # Add final chunk
-        if current_chunk.strip():
-            chunks.append(current_chunk.strip())
-
-        # Merge small chunks and handle oversized chunks
-        final_chunks = self._post_process_chunks(chunks)
-
-        return final_chunks
-
-    def _get_overlap_text(self, chunk: str, overlap_size: int) -> str:
-        """
-        Get overlap text from the end of a chunk, trying to preserve sentence boundaries.
-
-        Args:
-            chunk: Chunk to extract overlap from
-            overlap_size: Desired overlap size in characters
-
-        Returns:
-            Overlap text
-        """
-        if len(chunk) <= overlap_size:
-            return chunk
-
-        # Get overlap portion
-        overlap_text = chunk[-overlap_size:]
-
-        # Try to start at sentence boundary
-        sentences = self._split_into_sentences(overlap_text)
-        if len(sentences) > 1:
-            # Use last complete sentence(s) from overlap
-            # Take last 1-2 sentences depending on size
-            if len(sentences[-1]) < overlap_size * 0.3:
-                # Last sentence is short, include previous one too
-                overlap_text = (
-                    " ".join(sentences[-2:]) if len(sentences) >= 2 else sentences[-1]
+                self._add_current_chunk_if_exists(chunks, current_chunk)
+                current_chunk = ""
+                current_chunk = self._process_large_paragraph(
+                    para, chunks, current_chunk
                 )
             else:
-                overlap_text = sentences[-1]
+                current_chunk = self._process_normal_paragraph(
+                    para, chunks, current_chunk
+                )
+        self._add_current_chunk_if_exists(chunks, current_chunk)
 
-        return overlap_text.strip()
-
-    def _post_process_chunks(self, chunks: List[str]) -> List[str]:
-        """
-        Post-process chunks: merge small ones, split large ones.
-
-        Args:
-            chunks: List of chunks to process
-
-        Returns:
-            Processed chunks
-        """
-        if not chunks:
-            return []
-
-        final_chunks = []
-        i = 0
-
-        while i < len(chunks):
-            chunk = chunks[i]
-
-            # If chunk is too small, try to merge with next chunk
-            if len(chunk) < self.min_chunk_size and i < len(chunks) - 1:
-                next_chunk = chunks[i + 1]
-                merged = chunk + "\n\n" + next_chunk
-
-                # If merged chunk is still within limits, merge them
-                if len(merged) <= self.chunk_size:
-                    final_chunks.append(merged.strip())
-                    i += 2  # Skip next chunk as it's merged
-                    continue
-                else:
-                    # Can't merge, just add current chunk
-                    final_chunks.append(chunk.strip())
-                    i += 1
-            # If chunk is too large, split it
-            elif len(chunk) > self.chunk_size:
-                sub_chunks = self._hard_split(chunk)
-                final_chunks.extend(sub_chunks)
-                i += 1
-            else:
-                # Chunk is good size
-                final_chunks.append(chunk.strip())
-                i += 1
-
-        return [c for c in final_chunks if c.strip()]
-
-    def _hard_split(self, text: str) -> List[str]:
-        """
-        Hard split text when it exceeds chunk size even after sentence/paragraph splitting.
-
-        Args:
-            text: Text to split
-
-        Returns:
-            List of text chunks
-        """
-        chunks = []
-        start = 0
-
-        while start < len(text):
-            end = start + self.chunk_size
-            if end >= len(text):
-                chunks.append(text[start:].strip())
-                break
-
-            # Try to break at word boundary or sentence boundary
-            # Look backwards for good break point
-            best_break = end
-            for i in range(end, max(start, end - 200), -1):
-                if text[i] in ["\n", ".", "!", "?"]:
-                    # Prefer sentence boundary
-                    best_break = i + 1
-                    break
-                elif text[i] in [" ", "\t"]:
-                    # Word boundary
-                    best_break = i + 1
-                    # Continue looking for sentence boundary
-                    continue
-
-            chunk = text[start:best_break].strip()
-            if chunk:
-                chunks.append(chunk)
-
-            # Move start with overlap
-            if self.chunk_overlap > 0:
-                overlap_start = max(start, best_break - self.chunk_overlap)
-                # Try to start overlap at word boundary
-                for i in range(overlap_start, best_break):
-                    if text[i] in [" ", "\n", "\t"]:
-                        start = i + 1
-                        break
-                else:
-                    start = overlap_start
-            else:
-                start = best_break
-
-        return chunks
+        return self._post_process_chunks(chunks)
 
     def chunk_document(self, text: str, metadata: Dict = None) -> List[Dict]:
-        """
-        Chunk a document and return chunks with metadata.
-
-        Args:
-            text: Document text to chunk
-            metadata: Optional metadata to attach to each chunk
-
-        Returns:
-            List of chunk dictionaries with text and metadata
-        """
+        """Chunk a document and return chunks with metadata."""
         chunks = self.chunk_text(text)
 
         if not chunks:
@@ -400,21 +309,3 @@ class ChunkingService:
             f"Created {len(result)} chunks from document (avg size: {sum(len(c['text']) for c in result) / len(result):.0f} chars)"
         )
         return result
-
-
-"""
-Chunking logic:
-
-    - first we split by paragraphs for better context preservation
-    - then we split by sentences for better sentence boundaries
-    - then we split by words for better word boundaries
-    - then we split by characters for better character boundaries
-    - then we merge small chunks and handle oversized chunks
-    - then we return the chunks
-
-    - we also add metadata to each chunk
-    - we also add the chunk index to each chunk
-    - we also add the chunk size to each chunk
-    - we also add the word count to each chunk
-    - we also add the char count to each chunk
-    """
