@@ -1,0 +1,71 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+*.egg
+
+# Virtual Environment
+venv/
+ENV/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+logs/
+*.log
+
+# Local configuration
+.env
+.env.local
+
+# Database (will be created in container)
+*.sqlite3
+*.db
+rag_pipeline.db
+
+# OS specific
+.DS_Store
+Thumbs.db
+
+# Git
+.git/
+.gitignore
+
+# Documentation (not needed in container)
+docs/
+
+# Tests (not needed in container)
+tests/
+
+# Streamlit app (excluded as per requirements)
+streamlit_app.py
+
+# Build artifacts
+build/
+dist/
+*.whl
+
+# Coverage reports
+.coverage
+htmlcov/
+
+# Pytest cache
+.pytest_cache/
+
+# Mypy cache
+.mypy_cache/
+
+# Pre-commit
+.pre-commit-config.yaml
+
+# Setup config
+setup.cfg

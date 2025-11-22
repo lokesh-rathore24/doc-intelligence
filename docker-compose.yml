@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    container_name: rag-pipeline-api
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - DATABASE_URL=${DATABASE_URL:-sqlite+aiosqlite:///./rag_pipeline.db}
+      - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
+    volumes:
+      - ./rag_pipeline.db:/app/rag_pipeline.db
+    restart: unless-stopped
