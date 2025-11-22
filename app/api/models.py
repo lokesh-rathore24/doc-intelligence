@@ -1,7 +1,13 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
+
+from app.constants import (
+    DEFAULT_MIN_SIMILARITY_SCORE,
+    DEFAULT_RETRIEVAL_LIMIT,
+    DEFAULT_TEMPERATURE,
+)
 
 # NOTE: These are example models. You can change them as you see fit.
 
@@ -11,12 +17,6 @@ class ChatMessage(BaseModel):
 
     role: str = Field(..., description="Role of the message sender (user or assistant)")
     content: str = Field(..., description="Content of the message")
-
-    @validator("role")
-    def validate_role(cls, v):
-        if v not in ["user", "assistant", "system"]:
-            raise ValueError("Role must be 'user', 'assistant', or 'system'")
-        return v
 
 
 class ChatRequest(BaseModel):
@@ -37,7 +37,10 @@ class ChatRequest(BaseModel):
     stream: bool = Field(False, description="Whether to stream the response")
     max_tokens: Optional[int] = Field(None, description="Maximum tokens to generate")
     temperature: float = Field(
-        0.7, description="Temperature for response generation", ge=0, le=2
+        DEFAULT_TEMPERATURE,
+        description="Temperature for response generation",
+        ge=0,
+        le=2,
     )
 
 
@@ -72,12 +75,17 @@ class SearchRequest(BaseModel):
     """Request model for vector search."""
 
     query: str = Field(..., description="Search query text")
-    limit: int = Field(5, description="Maximum number of results to return")
+    limit: int = Field(
+        DEFAULT_RETRIEVAL_LIMIT, description="Maximum number of results to return"
+    )
     filters: Optional[Dict[str, Any]] = Field(
         None, description="Metadata filters to apply"
     )
     min_score: Optional[float] = Field(
-        0.0, description="Minimum similarity score threshold", ge=0, le=1
+        DEFAULT_MIN_SIMILARITY_SCORE,
+        description="Minimum similarity score threshold",
+        ge=0,
+        le=1,
     )
 
 

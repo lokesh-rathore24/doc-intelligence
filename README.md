@@ -84,7 +84,7 @@ We've provided a starter project with the following components:
 We've provided class stubs for the following services that you need to implement:
 
 1. **Embedding Service**: Interface for generating embeddings for text chunks
-2. **Chunking Service**: Interface for splitting documents into manageable chunks  
+2. **Chunking Service**: Interface for splitting documents into manageable chunks
 3. **Storage Service**: Interface for storing and retrieving document metadata and chunks
 4. **RAG Service**: Interface for the retrieval and generation process
 
