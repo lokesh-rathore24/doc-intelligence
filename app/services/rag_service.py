@@ -249,7 +249,9 @@ class RAGService:
                 context_text, query, has_history
             )
         else:
-            user_message = self._build_user_message_no_context(query, has_history)
+            user_message = self._build_user_message_no_context(
+                query, has_history, recent_history
+            )
 
         messages.append({"role": "user", "content": user_message})
 
@@ -335,10 +337,17 @@ class RAGService:
                 context_text=context_text, query=query
             )
 
-    def _build_user_message_no_context(self, query: str, has_history: bool) -> str:
+    def _build_user_message_no_context(
+        self,
+        query: str,
+        has_history: bool,
+        conversation_history: Optional[List[Dict]] = None,
+    ) -> str:
         """Build user message when no context is available."""
         if has_history:
-            return USER_MESSAGE_NO_CONTEXT_WITH_HISTORY.format(query=query)
+            return USER_MESSAGE_NO_CONTEXT_WITH_HISTORY.format(
+                query=query, conversation_history=conversation_history
+            )
         else:
             return USER_MESSAGE_NO_CONTEXT_NO_HISTORY.format(query=query)
 

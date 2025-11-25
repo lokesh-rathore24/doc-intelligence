@@ -55,7 +55,10 @@ async def test_db_session():
 
 @pytest.fixture
 def chunking_service():
-    return ChunkingService(chunk_size=100, chunk_overlap=20)
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        pytest.skip("OPENAI_API_KEY not set")
+    return ChunkingService(chunk_size=100, chunk_overlap=20, api_key=api_key)
 
 
 @pytest.fixture

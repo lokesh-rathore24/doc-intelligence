@@ -1,4 +1,4 @@
-"""PDF document processing pipeline: extraction, chunking, storage, and embedding generation."""
+"""Document processing pipeline: extraction, chunking, storage, and embedding generation for PDF and Markdown files."""
 
 import logging
 from pathlib import Path
@@ -24,6 +24,71 @@ class DocumentProcessor:
         self.chunking_service = ChunkingService()
         self.storage_service = DocumentStorageService()
         self.vector_store = VectorStore(self.embedding_service)
+
+    def extract_text(self, file_path: Path) -> str:
+        """
+        Extract text from a document file (supports PDF and Markdown).
+
+        Args:
+            file_path: Path to the document file
+
+        Returns:
+            Extracted text content
+
+        Raises:
+            FileNotFoundError: If file doesn't exist
+            ValueError: If file type is not supported
+        """
+        if not file_path.exists():
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        file_extension = file_path.suffix.lower()
+
+        if file_extension == ".pdf":
+            return self.extract_text_from_pdf(file_path)
+        elif file_extension in [".md", ".markdown"]:
+            return self.extract_text_from_markdown(file_path)
+        else:
+            raise ValueError(f"Unsupported file type: {file_extension}")
+
+    def extract_text_from_markdown(self, md_path: Path) -> str:
+        """
+        Extract text from Markdown file.
+
+        Args:
+            md_path: Path to the markdown file
+
+        Returns:
+            Raw text content from markdown file
+        """
+        if not md_path.exists():
+            raise FileNotFoundError(f"Markdown file not found: {md_path}")
+
+        try:
+            with open(md_path, encoding="utf-8") as f:
+                text = f.read()
+
+            if not text or not text.strip():
+                raise ValueError(f"No text found in markdown file: {md_path}")
+
+            logger.info(
+                f"Successfully extracted {len(text)} characters from {md_path.name}"
+            )
+            return text
+
+        except UnicodeDecodeError:
+            # Try with a different encoding if UTF-8 fails
+            try:
+                with open(md_path, encoding="latin-1") as f:
+                    text = f.read()
+                logger.warning(f"Used latin-1 encoding for {md_path.name}")
+                return text
+            except Exception as e:
+                logger.error(f"Failed to read markdown file {md_path}: {e}")
+                raise
+        except Exception as e:
+            logger.error(f"Error extracting text from {md_path}: {e}")
+            raise
 
     def extract_text_from_pdf(self, pdf_path: Path) -> str:
         """Extract text from PDF using pdfplumber with PyPDF2 fallback."""
@@ -86,18 +151,28 @@ class DocumentProcessor:
         return "\n\n".join(text_parts)
 
     async def process_sample_documents(self, sample_data_path: Path):
-        """Process PDF documents from sample_data folder."""
+        """Process documents (PDF and Markdown) from sample_data folder."""
         sample_data_path = Path(sample_data_path)
         if not sample_data_path.exists():
             logger.warning(f"Sample data directory not found: {sample_data_path}")
             return
 
+        # Collect all supported file types
         pdf_files = list(sample_data_path.glob("*.pdf"))
-        if not pdf_files:
-            logger.warning(f"No PDF files found in {sample_data_path}")
+        md_files = list(sample_data_path.glob("*.md"))
+        markdown_files = list(sample_data_path.glob("*.markdown"))
+
+        all_files = pdf_files + md_files + markdown_files
+
+        if not all_files:
+            logger.warning(
+                f"No supported files (PDF, MD, Markdown) found in {sample_data_path}"
+            )
             return
 
-        logger.info(f"Found {len(pdf_files)} PDF files to process")
+        logger.info(
+            f"Found {len(all_files)} files to process ({len(pdf_files)} PDFs, {len(md_files + markdown_files)} Markdown)"
+        )
 
         async with async_sessionmaker() as db_session:
             from app.db.session import _session
@@ -105,15 +180,15 @@ class DocumentProcessor:
             _session.set(db_session)
             try:
                 processed_count = 0
-                for pdf_file in pdf_files:
-                    if await self._process_single_document(pdf_file):
+                for file_path in all_files:
+                    if await self._process_single_document(file_path):
                         processed_count += 1
 
                 self.vector_store.clear_cache()
                 await db_session.commit()
 
                 logger.info(
-                    f"Processing completed: {processed_count}/{len(pdf_files)} documents processed"
+                    f"Processing completed: {processed_count}/{len(all_files)} documents processed"
                 )
 
             except Exception as e:
@@ -121,9 +196,9 @@ class DocumentProcessor:
                 await db_session.rollback()
                 raise
 
-    async def _process_single_document(self, pdf_file: Path) -> bool:
-        """Process a single PDF document. Returns True if successful."""
-        filename = pdf_file.name
+    async def _process_single_document(self, file_path: Path) -> bool:
+        """Process a single document (PDF or Markdown). Returns True if successful."""
+        filename = file_path.name
 
         # Skip if already processed
         if await self.storage_service.document_exists(filename):
@@ -133,15 +208,18 @@ class DocumentProcessor:
         try:
             logger.info(f"Processing {filename}...")
 
-            # Extract and validate text
-            text = self.extract_text_from_pdf(pdf_file)
+            # Extract and validate text (works for both PDF and Markdown)
+            text = self.extract_text(file_path)
             if not text or not text.strip():
                 logger.warning(f"No text extracted from {filename}, skipping...")
                 return False
 
+            # Determine file type for metadata
+            file_type = file_path.suffix.lower()[1:]  # Remove the dot
+
             # Create chunks
             chunks_data = self.chunking_service.chunk_document(
-                text, metadata={"source_file": filename}
+                text, metadata={"source_file": filename, "file_type": file_type}
             )
             if not chunks_data:
                 logger.warning(f"No chunks created for {filename}, skipping...")
@@ -150,7 +228,7 @@ class DocumentProcessor:
             # Store document and chunks
             document_id = await self.storage_service.store_document(
                 filename=filename,
-                file_path=str(pdf_file),
+                file_path=str(file_path),
                 chunks=chunks_data,
             )
 
