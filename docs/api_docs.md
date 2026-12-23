@@ -1,141 +1,63 @@
-# API Usage Examples
+# Document Intelligence API Reference
 
-### 1. Chat Endpoint
+Base prefix: `/api/v1`
 
-Ask a question and get an answer with source citations:
+### 1. Knowledge Bases
 
-```bash
-curl -X POST "http://localhost:8000/api/v1/chat" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "What is the main agreement about?"}
-    ],
-    "temperature": 0.7
-  }'
-```
+- `POST /api/v1/knowledge-bases` — Create a knowledge base
+  ```bash
+  curl -X POST "http://localhost:8000/api/v1/knowledge-bases" \
+    -H "Content-Type: application/json" \
+    -d '{"name": "Product Docs", "description": "User guides", "chunking_strategy": "recursive"}'
+  ```
+- `GET /api/v1/knowledge-bases` — List all knowledge bases with document counts
+- `GET /api/v1/knowledge-bases/{kb_id}` — Get details of a knowledge base
+- `PATCH /api/v1/knowledge-bases/{kb_id}` — Update name, description, `system_prompt`, or model/chunking settings
+- `DELETE /api/v1/knowledge-bases/{kb_id}` — Delete a knowledge base and cascade-delete its documents, vectors, and conversations
 
-**Response:**
-```json
-{
-  "message": {
-    "role": "assistant",
-    "content": "Based on the documents, the main agreement is..."
-  },
-  "conversation_id": "uuid-here",
-  "sources": [
-    {
-      "document_id": "doc-id",
-      "document_filename": "MSA_Docsum_Google.pdf",
-      "chunk_id": "chunk-id",
-      "chunk_index": 0,
-      "similarity_score": 0.85,
-      "text_preview": "The agreement covers..."
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 500,
-    "completion_tokens": 150,
-    "total_tokens": 650
-  }
-}
-```
+### 2. Document Upload & Management
 
-### 2. Continue a Conversation
+- `POST /api/v1/knowledge-bases/{kb_id}/documents` — Upload one or more files (`multipart/form-data`)
+  ```bash
+  curl -X POST "http://localhost:8000/api/v1/knowledge-bases/{kb_id}/documents" \
+    -F "files=@./sample_data/00_Integration_Overview.md" \
+    -F 'metadata={"team":"integrations"}'
+  ```
+  Query flags:
+  - `async_process=true` queues extraction/embedding in FastAPI `BackgroundTasks` and returns `status="pending"` immediately.
+  - `deduplicate=true` (default) skips re-indexing identical file bytes (SHA-256) in the same KB.
+- `GET /api/v1/knowledge-bases/{kb_id}/documents` — List documents in a KB
+- `GET /api/v1/documents/{document_id}` — Inspect document status (`pending`, `processing`, `ready`, `failed`) and `chunk_count`
+- `DELETE /api/v1/knowledge-bases/{kb_id}/documents/{document_id}` — Remove a document, its chunks/embeddings, and its stored file
 
-Use the `conversation_id` from the previous response:
+### 3. Semantic Search
 
-```bash
-curl -X POST "http://localhost:8000/api/v1/chat" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "What are the key terms?"}
-    ],
-    "conversation_id": "uuid-from-previous-response"
-  }'
-```
+- `POST /api/v1/knowledge-bases/{kb_id}/search`
+  ```bash
+  curl -X POST "http://localhost:8000/api/v1/knowledge-bases/{kb_id}/search" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "query": "How does OAuth token refresh work?",
+      "limit": 5,
+      "min_score": 0.3,
+      "filters": {"file_type": "md"}
+    }'
+  ```
 
-### 3. Get Conversation History
+### 4. AI Chat & Conversations
 
-```bash
-curl "http://localhost:8000/api/v1/conversations/{conversation_id}"
-```
-
-### 4. List Documents
-
-```bash
-curl "http://localhost:8000/api/v1/documents"
-```
-
-### 5. Get Document Details
-
-```bash
-curl "http://localhost:8000/api/v1/documents/{document_id}"
-```
-
-### 6. Vector Search (for testing)
-
-```bash
-curl -X POST "http://localhost:8000/api/v1/search" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "What is the agreement about?",
-    "limit": 5,
-    "min_score": 0.5
-  }'
-```
-
-## API Endpoints
-
-### POST `/api/v1/chat`
-Main chat endpoint for asking questions.
-
-**Request Body:**
-- `messages` (List[ChatMessage]): List of messages (at least one user message)
-- `conversation_id` (Optional[str]): Continue existing conversation
-- `use_knowledge_base` (bool, default: true): Whether to use RAG
-- `temperature` (float, default: 0.7): Response temperature
-- `max_tokens` (Optional[int]): Max tokens to generate
-
-**Response:**
-- `message`: Assistant response
-- `conversation_id`: Conversation ID
-- `sources`: List of source citations
-- `usage`: Token usage information
-
-### GET `/api/v1/conversations/{conversation_id}`
-Get conversation history.
-
-**Response:**
-- `conversation_id`: Conversation ID
-- `created_at`: Creation timestamp
-- `updated_at`: Last update timestamp
-- `messages`: List of messages
-
-### GET `/api/v1/documents`
-List all documents in the knowledge base.
-
-**Response:**
-- `total`: Number of documents
-- `documents`: List of document objects
-
-### GET `/api/v1/documents/{document_id}`
-Get document details.
-
-**Response:**
-- Document metadata and chunk count
-
-### POST `/api/v1/search`
-Vector search endpoint (for testing/debugging).
-
-**Request Body:**
-- `query` (str): Search query
-- `limit` (int, default: 5): Max results
-- `min_score` (float, default: 0.0): Minimum similarity score
-- `filters` (Optional[Dict]): Metadata filters
-
-**Response:**
-- `query`: Original query
-- `results`: List of matching chunks
-- `total_found`: Number of results
+- `POST /api/v1/knowledge-bases/{kb_id}/chat`
+  ```bash
+  curl -X POST "http://localhost:8000/api/v1/knowledge-bases/{kb_id}/chat" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "messages": [{"role": "user", "content": "How does OAuth work?"}],
+      "use_knowledge_base": true,
+      "stream": false,
+      "temperature": 0.7
+    }'
+  ```
+  Set `"stream": true` for `text/event-stream` Server-Sent Events (`ChatStreamChunk` payloads).
+- `GET /api/v1/knowledge-bases/{kb_id}/conversations` — List conversations in a KB
+- `GET /api/v1/conversations/{conversation_id}` — Get messages in a conversation
+- `DELETE /api/v1/conversations/{conversation_id}` — Delete a conversation

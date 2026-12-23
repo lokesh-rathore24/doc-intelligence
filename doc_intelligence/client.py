@@ -1,0 +1,823 @@
+"""Public Async and Sync Python SDK clients for the Document Intelligence library."""
+
+from __future__ import annotations
+
+import asyncio
+import queue
+import threading
+from pathlib import Path
+from typing import Any, AsyncIterator, BinaryIO, Dict, Iterable, Iterator, List, Optional, Sequence, Union
+
+from openai import AsyncOpenAI
+
+from doc_intelligence.config import DocIntelligenceConfig
+from doc_intelligence.db.database import Database
+from doc_intelligence.db.models import Document, KnowledgeBase
+from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.exceptions import ValidationError
+from doc_intelligence.ingestion.embeddings import EmbeddingService
+from doc_intelligence.ingestion.extractors import DocumentExtractor
+from doc_intelligence.ingestion.file_storage import LocalFileStorage
+from doc_intelligence.ingestion.pipeline import IngestionPipeline
+from doc_intelligence.rag.chat import RAGService
+from doc_intelligence.rag.search import SearchService
+from doc_intelligence.repositories.conversation_repo import ConversationRepository
+from doc_intelligence.repositories.document_repo import DocumentRepository
+from doc_intelligence.repositories.knowledge_base_repo import KnowledgeBaseRepository
+from doc_intelligence.schemas import (
+    ChatMessage,
+    ChatResponse,
+    ChatStreamChunk,
+    ConversationDetail,
+    ConversationSummary,
+    DocumentInfo,
+    KnowledgeBaseInfo,
+    MessageInfo,
+    SearchResponse,
+)
+
+
+def _kb_to_schema(kb: KnowledgeBase, doc_count: int = 0) -> KnowledgeBaseInfo:
+    return KnowledgeBaseInfo(
+        id=kb.id,
+        name=kb.name,
+        description=kb.description,
+        system_prompt=kb.system_prompt,
+        embedding_model=kb.embedding_model,
+        llm_model=kb.llm_model,
+        chunk_size=kb.chunk_size,
+        chunk_overlap=kb.chunk_overlap,
+        min_chunk_size=kb.min_chunk_size,
+        chunking_strategy=kb.chunking_strategy,
+        metadata=kb.meta_data or {},
+        document_count=doc_count,
+        created_at=kb.created_at,
+        updated_at=kb.updated_at,
+    )
+
+
+def _doc_to_schema(
+    doc: Document, chunk_count: int = 0, deduplicated: bool = False
+) -> DocumentInfo:
+    return DocumentInfo(
+        id=doc.id,
+        knowledge_base_id=doc.knowledge_base_id,
+        filename=doc.filename,
+        file_path=doc.file_path,
+        content_type=doc.content_type,
+        file_size=doc.file_size,
+        content_hash=doc.content_hash,
+        status=doc.status,
+        error_message=doc.error_message,
+        uploaded_at=doc.uploaded_at,
+        chunk_count=chunk_count,
+        metadata=doc.meta_data or {},
+        deduplicated=deduplicated,
+    )
+
+
+class AsyncDocIntelligence:
+    """Async Document Intelligence library client."""
+
+    def __init__(
+        self,
+        config: Optional[DocIntelligenceConfig] = None,
+        *,
+        openai_client: Optional[AsyncOpenAI] = None,
+        **config_overrides,
+    ) -> None:
+        if config is None:
+            self.config = DocIntelligenceConfig.from_env(**config_overrides)
+        elif config_overrides:
+            self.config = config.model_copy(update=config_overrides)
+        else:
+            self.config = config
+
+        self._openai_client = openai_client
+        self.database = Database(
+            database_url=self.config.database_url, echo=self.config.sql_echo
+        )
+        self.kb_repo = KnowledgeBaseRepository()
+        self.doc_repo = DocumentRepository()
+        self.conv_repo = ConversationRepository()
+        self.vector_store = VectorStore()
+        self.extractor = DocumentExtractor()
+        self.file_storage = LocalFileStorage(self.config.storage_dir)
+        self.embedding_service = EmbeddingService(
+            model=self.config.default_embedding_model,
+            openai_client=openai_client,
+            api_key=self.config.resolve_api_key(),
+            base_url=self.config.openai_base_url,
+            max_retries=self.config.default_max_retries,
+            batch_size=self.config.embedding_batch_size,
+        )
+        self.ingestion_pipeline = IngestionPipeline(
+            config=self.config,
+            kb_repo=self.kb_repo,
+            doc_repo=self.doc_repo,
+            vector_store=self.vector_store,
+            extractor=self.extractor,
+            embedding_service=self.embedding_service,
+            file_storage=self.file_storage,
+            openai_client=openai_client,
+        )
+        self.search_service = SearchService(
+            config=self.config,
+            kb_repo=self.kb_repo,
+            embedding_service=self.embedding_service,
+            vector_store=self.vector_store,
+        )
+        self.rag_service = RAGService(
+            config=self.config,
+            database=self.database,
+            kb_repo=self.kb_repo,
+            conv_repo=self.conv_repo,
+            embedding_service=self.embedding_service,
+            vector_store=self.vector_store,
+            openai_client=openai_client,
+        )
+        self._initialized = False
+
+    async def initialize(self) -> "AsyncDocIntelligence":
+        """Initialize database tables."""
+        if not self._initialized:
+            await self.database.init_db()
+            self._initialized = True
+        return self
+
+    async def close(self) -> None:
+        """Close database engine and clear cached vectors."""
+        self.vector_store.clear_cache()
+        await self.database.close()
+        self._initialized = False
+
+    async def __aenter__(self) -> "AsyncDocIntelligence":
+        return await self.initialize()
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------
+    # Knowledge Bases
+    # ------------------------------------------------------------------
+
+    async def create_knowledge_base(
+        self,
+        name: str,
+        *,
+        description: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        chunk_size: Optional[int] = None,
+        chunk_overlap: Optional[int] = None,
+        min_chunk_size: Optional[int] = None,
+        chunking_strategy: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> KnowledgeBaseInfo:
+        """Create a new isolated knowledge base."""
+        await self.initialize()
+        eff_chunk_size = chunk_size or self.config.default_chunk_size
+        eff_overlap = (
+            chunk_overlap
+            if chunk_overlap is not None
+            else self.config.default_chunk_overlap
+        )
+        eff_min_chunk = (
+            min_chunk_size
+            if min_chunk_size is not None
+            else self.config.default_min_chunk_size
+        )
+        eff_strategy = chunking_strategy or self.config.default_chunking_strategy
+        if eff_overlap >= eff_chunk_size:
+            raise ValidationError("chunk_overlap must be less than chunk_size")
+        if eff_strategy not in ("recursive", "llm"):
+            raise ValidationError("chunking_strategy must be 'recursive' or 'llm'")
+
+        async with self.database.session() as session:
+            kb = await self.kb_repo.create(
+                session,
+                name=name.strip(),
+                description=description,
+                system_prompt=system_prompt,
+                embedding_model=embedding_model or self.config.default_embedding_model,
+                llm_model=llm_model or self.config.default_llm_model,
+                chunk_size=eff_chunk_size,
+                chunk_overlap=eff_overlap,
+                min_chunk_size=eff_min_chunk,
+                chunking_strategy=eff_strategy,
+                metadata=metadata,
+            )
+            return _kb_to_schema(kb, doc_count=0)
+
+    async def get_knowledge_base(self, kb_id: str) -> KnowledgeBaseInfo:
+        """Get knowledge base details by ID."""
+        await self.initialize()
+        async with self.database.session() as session:
+            kb = await self.kb_repo.get_or_raise(session, kb_id)
+            doc_count = await self.kb_repo.count_documents(session, kb.id)
+            return _kb_to_schema(kb, doc_count=doc_count)
+
+    async def get_knowledge_base_by_name(
+        self, name: str
+    ) -> Optional[KnowledgeBaseInfo]:
+        """Look up a knowledge base by exact name."""
+        await self.initialize()
+        async with self.database.session() as session:
+            kb = await self.kb_repo.get_by_name(session, name)
+            if kb is None:
+                return None
+            doc_count = await self.kb_repo.count_documents(session, kb.id)
+            return _kb_to_schema(kb, doc_count=doc_count)
+
+    async def list_knowledge_bases(self) -> List[KnowledgeBaseInfo]:
+        """List all knowledge bases ordered by most recently created."""
+        await self.initialize()
+        async with self.database.session() as session:
+            rows = await self.kb_repo.list_with_counts(session)
+            return [_kb_to_schema(kb, doc_count=count) for kb, count in rows]
+
+    async def update_knowledge_base(
+        self,
+        kb_id: str,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        chunk_size: Optional[int] = None,
+        chunk_overlap: Optional[int] = None,
+        min_chunk_size: Optional[int] = None,
+        chunking_strategy: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> KnowledgeBaseInfo:
+        """Update knowledge base configuration."""
+        await self.initialize()
+        if chunking_strategy is not None and chunking_strategy not in ("recursive", "llm"):
+            raise ValidationError("chunking_strategy must be 'recursive' or 'llm'")
+
+        async with self.database.session() as session:
+            kb = await self.kb_repo.update(
+                session,
+                kb_id,
+                name=name.strip() if name is not None else None,
+                description=description,
+                system_prompt=system_prompt,
+                llm_model=llm_model,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                min_chunk_size=min_chunk_size,
+                chunking_strategy=chunking_strategy,
+                metadata=metadata,
+            )
+            if kb.chunk_overlap >= kb.chunk_size:
+                raise ValidationError("chunk_overlap must be less than chunk_size")
+            doc_count = await self.kb_repo.count_documents(session, kb.id)
+            return _kb_to_schema(kb, doc_count=doc_count)
+
+    async def delete_knowledge_base(self, kb_id: str) -> None:
+        """Delete a knowledge base and all its documents, vectors, and conversations."""
+        await self.initialize()
+        async with self.database.session() as session:
+            await self.kb_repo.delete(session, kb_id)
+        self.vector_store.invalidate_kb(kb_id)
+        self.file_storage.delete_kb_dir(kb_id)
+
+    # ------------------------------------------------------------------
+    # Documents
+    # ------------------------------------------------------------------
+
+    def _read_source(
+        self,
+        source: Union[Path, str, bytes, BinaryIO],
+        filename: Optional[str],
+    ) -> tuple:
+        if isinstance(source, (Path, str)):
+            path = Path(source)
+            if not path.exists() or not path.is_file():
+                raise FileNotFoundError(f"Document file not found: {path}")
+            return path.read_bytes(), filename or path.name
+        if isinstance(source, (bytes, bytearray)):
+            return bytes(source), filename or "document.txt"
+        if hasattr(source, "read"):
+            raw = source.read()
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            inferred = getattr(source, "name", None)
+            resolved_name = filename or (Path(inferred).name if inferred else "document.txt")
+            return raw, resolved_name
+        raise ValidationError(f"Unsupported document source type: {type(source)}")
+
+    async def upload_document(
+        self,
+        kb_id: str,
+        source: Union[Path, str, bytes, BinaryIO],
+        *,
+        filename: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        chunking_strategy: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> DocumentInfo:
+        """Upload, chunk, and index a document into a knowledge base."""
+        await self.initialize()
+        data, resolved_name = self._read_source(source, filename)
+
+        async with self.database.session() as session:
+            kb = await self.kb_repo.get_or_raise(session, kb_id)
+            doc, is_dup = await self.ingestion_pipeline.create_pending_document(
+                session,
+                knowledge_base_id=kb.id,
+                filename=resolved_name,
+                data=data,
+                metadata=metadata,
+                deduplicate=deduplicate,
+            )
+            if is_dup:
+                chunk_count = await self.doc_repo.count_chunks(session, doc.id)
+                return _doc_to_schema(doc, chunk_count=chunk_count, deduplicated=True)
+
+            doc_id = doc.id
+
+        # Run processing in a dedicated session so failure status persists cleanly
+        try:
+            async with self.database.session() as session:
+                kb = await self.kb_repo.get_or_raise(session, kb_id)
+                doc = await self.doc_repo.get_or_raise(session, doc_id, kb_id)
+                chunk_count = await self.ingestion_pipeline.process_document_bytes(
+                    session,
+                    kb=kb,
+                    doc=doc,
+                    data=data,
+                    chunking_strategy=chunking_strategy,
+                    extra_metadata=metadata,
+                )
+                return _doc_to_schema(doc, chunk_count=chunk_count, deduplicated=False)
+        except Exception as exc:
+            async with self.database.session() as err_session:
+                failed_doc = await self.doc_repo.get(err_session, doc_id)
+                if failed_doc is not None:
+                    failed_doc.status = "failed"
+                    failed_doc.error_message = str(exc)
+            raise
+
+    async def schedule_document_upload(
+        self,
+        kb_id: str,
+        source: Union[Path, str, bytes, BinaryIO],
+        *,
+        filename: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        deduplicate: bool = True,
+    ) -> tuple:
+        """
+        Persist a pending document and return (DocumentInfo, raw_bytes, should_process).
+        Useful when queuing background ingestion tasks in web servers.
+        """
+        await self.initialize()
+        data, resolved_name = self._read_source(source, filename)
+        async with self.database.session() as session:
+            doc, is_dup = await self.ingestion_pipeline.create_pending_document(
+                session,
+                knowledge_base_id=kb_id,
+                filename=resolved_name,
+                data=data,
+                metadata=metadata,
+                deduplicate=deduplicate,
+            )
+            chunk_count = await self.doc_repo.count_chunks(session, doc.id) if is_dup else 0
+            info = _doc_to_schema(doc, chunk_count=chunk_count, deduplicated=is_dup)
+            return info, data, (not is_dup)
+
+    async def process_pending_document(
+        self,
+        kb_id: str,
+        doc_id: str,
+        data: bytes,
+        *,
+        chunking_strategy: Optional[str] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
+    ) -> DocumentInfo:
+        """Finish ingesting a previously scheduled pending document."""
+        await self.initialize()
+        try:
+            async with self.database.session() as session:
+                kb = await self.kb_repo.get_or_raise(session, kb_id)
+                doc = await self.doc_repo.get_or_raise(session, doc_id, kb_id)
+                chunk_count = await self.ingestion_pipeline.process_document_bytes(
+                    session,
+                    kb=kb,
+                    doc=doc,
+                    data=data,
+                    chunking_strategy=chunking_strategy,
+                    extra_metadata=extra_metadata,
+                )
+                return _doc_to_schema(doc, chunk_count=chunk_count)
+        except Exception as exc:
+            async with self.database.session() as err_session:
+                failed_doc = await self.doc_repo.get(err_session, doc_id)
+                if failed_doc is not None:
+                    failed_doc.status = "failed"
+                    failed_doc.error_message = str(exc)
+            raise
+
+    async def upload_text(
+        self,
+        kb_id: str,
+        text: str,
+        *,
+        title: str = "note.txt",
+        metadata: Optional[Dict[str, Any]] = None,
+        chunking_strategy: Optional[str] = None,
+        deduplicate: bool = True,
+    ) -> DocumentInfo:
+        """Upload raw text content directly into a knowledge base."""
+        if not text or not text.strip():
+            raise ValidationError("Text content cannot be empty")
+        filename = title if Path(title).suffix else f"{title}.txt"
+        return await self.upload_document(
+            kb_id,
+            text.encode("utf-8"),
+            filename=filename,
+            metadata=metadata,
+            chunking_strategy=chunking_strategy,
+            deduplicate=deduplicate,
+        )
+
+    async def ingest_directory(
+        self,
+        kb_id: str,
+        directory: Union[Path, str],
+        *,
+        recursive: bool = False,
+        extensions: Optional[Iterable[str]] = None,
+        deduplicate: bool = True,
+    ) -> List[DocumentInfo]:
+        """Ingest all supported documents from a directory into a knowledge base."""
+        dir_path = Path(directory)
+        if not dir_path.exists() or not dir_path.is_dir():
+            raise FileNotFoundError(f"Directory not found: {dir_path}")
+
+        allowed = (
+            {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+            if extensions is not None
+            else None
+        )
+        iterator = dir_path.rglob("*") if recursive else dir_path.iterdir()
+        files = sorted(
+            p
+            for p in iterator
+            if p.is_file()
+            and self.extractor.supports(p.name)
+            and (allowed is None or p.suffix.lower() in allowed)
+        )
+
+        results: List[DocumentInfo] = []
+        for file_path in files:
+            results.append(
+                await self.upload_document(
+                    kb_id, file_path, deduplicate=deduplicate
+                )
+            )
+        return results
+
+    async def list_documents(self, kb_id: str) -> List[DocumentInfo]:
+        """List all documents in a knowledge base."""
+        await self.initialize()
+        async with self.database.session() as session:
+            await self.kb_repo.get_or_raise(session, kb_id)
+            rows = await self.doc_repo.list_by_kb(session, kb_id)
+            return [_doc_to_schema(doc, chunk_count=cnt) for doc, cnt in rows]
+
+    async def get_document(
+        self, document_id: str, kb_id: Optional[str] = None
+    ) -> DocumentInfo:
+        """Get document details and chunk count."""
+        await self.initialize()
+        async with self.database.session() as session:
+            doc = await self.doc_repo.get_or_raise(
+                session, document_id, knowledge_base_id=kb_id
+            )
+            cnt = await self.doc_repo.count_chunks(session, doc.id)
+            return _doc_to_schema(doc, chunk_count=cnt)
+
+    async def delete_document(
+        self, document_id: str, kb_id: Optional[str] = None
+    ) -> None:
+        """Delete a document, its chunks/embeddings, and any stored raw file."""
+        await self.initialize()
+        async with self.database.session() as session:
+            doc = await self.doc_repo.delete(
+                session, document_id, knowledge_base_id=kb_id
+            )
+            actual_kb_id = doc.knowledge_base_id
+            stored_path = doc.file_path
+        self.vector_store.remove_document(actual_kb_id, document_id)
+        self.file_storage.delete_file(stored_path)
+
+    # ------------------------------------------------------------------
+    # Search & Chat
+    # ------------------------------------------------------------------
+
+    async def search(
+        self,
+        kb_id: str,
+        query: str,
+        *,
+        limit: Optional[int] = None,
+        min_score: Optional[float] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        max_per_document: Optional[int] = None,
+    ) -> SearchResponse:
+        """Perform semantic vector search within a single knowledge base."""
+        await self.initialize()
+        async with self.database.session() as session:
+            return await self.search_service.search(
+                session,
+                knowledge_base_id=kb_id,
+                query=query,
+                limit=limit,
+                min_score=min_score,
+                filters=filters,
+                max_per_document=max_per_document,
+            )
+
+    async def chat(
+        self,
+        kb_id: str,
+        messages: Union[str, Sequence[Union[ChatMessage, Dict[str, str]]]],
+        *,
+        conversation_id: Optional[str] = None,
+        use_knowledge_base: bool = True,
+        limit: Optional[int] = None,
+        min_score: Optional[float] = None,
+        max_per_document: Optional[int] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> ChatResponse:
+        """Chat with AI grounded in a specific knowledge base."""
+        await self.initialize()
+        async with self.database.session() as session:
+            return await self.rag_service.chat(
+                session,
+                knowledge_base_id=kb_id,
+                messages=messages,
+                conversation_id=conversation_id,
+                use_knowledge_base=use_knowledge_base,
+                limit=limit,
+                min_score=min_score,
+                max_per_document=max_per_document,
+                filters=filters,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+
+    async def chat_stream(
+        self,
+        kb_id: str,
+        messages: Union[str, Sequence[Union[ChatMessage, Dict[str, str]]]],
+        *,
+        conversation_id: Optional[str] = None,
+        use_knowledge_base: bool = True,
+        limit: Optional[int] = None,
+        min_score: Optional[float] = None,
+        max_per_document: Optional[int] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        """Stream AI chat tokens grounded in a specific knowledge base."""
+        await self.initialize()
+        async for chunk in self.rag_service.chat_stream(
+            knowledge_base_id=kb_id,
+            messages=messages,
+            conversation_id=conversation_id,
+            use_knowledge_base=use_knowledge_base,
+            limit=limit,
+            min_score=min_score,
+            max_per_document=max_per_document,
+            filters=filters,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        ):
+            yield chunk
+
+    # ------------------------------------------------------------------
+    # Conversations
+    # ------------------------------------------------------------------
+
+    async def list_conversations(self, kb_id: str) -> List[ConversationSummary]:
+        """List conversations belonging to a knowledge base."""
+        await self.initialize()
+        async with self.database.session() as session:
+            await self.kb_repo.get_or_raise(session, kb_id)
+            conversations = await self.conv_repo.list_by_kb(session, kb_id)
+            preview_len = self.config.message_preview_length
+            summaries: List[ConversationSummary] = []
+
+            for conv in conversations:
+                msgs = await self.conv_repo.get_messages(session, conv.id)
+                first_msg = msgs[0] if msgs else None
+                preview = "No messages"
+                if first_msg:
+                    preview = (
+                        f"{first_msg.content[:preview_len]}..."
+                        if len(first_msg.content) > preview_len
+                        else first_msg.content
+                    )
+                summaries.append(
+                    ConversationSummary(
+                        conversation_id=conv.id,
+                        knowledge_base_id=conv.knowledge_base_id,
+                        title=conv.title,
+                        created_at=conv.created_at,
+                        updated_at=conv.updated_at,
+                        message_count=len(msgs),
+                        preview=preview,
+                    )
+                )
+            return summaries
+
+    async def get_conversation(
+        self, conversation_id: str, kb_id: Optional[str] = None
+    ) -> ConversationDetail:
+        """Retrieve a conversation and all its messages."""
+        await self.initialize()
+        async with self.database.session() as session:
+            conv = await self.conv_repo.get_or_raise(
+                session, conversation_id, knowledge_base_id=kb_id
+            )
+            msgs = await self.conv_repo.get_messages(session, conv.id)
+            return ConversationDetail(
+                conversation_id=conv.id,
+                knowledge_base_id=conv.knowledge_base_id,
+                title=conv.title,
+                created_at=conv.created_at,
+                updated_at=conv.updated_at,
+                messages=[
+                    MessageInfo(
+                        id=m.id,
+                        role=m.role,
+                        content=m.content,
+                        created_at=m.created_at,
+                        metadata=m.meta_data or {},
+                    )
+                    for m in msgs
+                ],
+            )
+
+    async def delete_conversation(
+        self, conversation_id: str, kb_id: Optional[str] = None
+    ) -> None:
+        """Delete a conversation and its messages."""
+        await self.initialize()
+        async with self.database.session() as session:
+            await self.conv_repo.delete(
+                session, conversation_id, knowledge_base_id=kb_id
+            )
+
+
+class DocIntelligence:
+    """Synchronous facade over AsyncDocIntelligence for scripts and notebooks."""
+
+    def __init__(
+        self,
+        config: Optional[DocIntelligenceConfig] = None,
+        *,
+        openai_client: Optional[AsyncOpenAI] = None,
+        **config_overrides,
+    ) -> None:
+        self._async_client = AsyncDocIntelligence(
+            config=config, openai_client=openai_client, **config_overrides
+        )
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="doc-intelligence-loop", daemon=True
+        )
+        self._thread.start()
+        self._run(self._async_client.initialize())
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def _run(self, coro):
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()
+
+    def close(self) -> None:
+        if self._loop.is_running():
+            try:
+                self._run(self._async_client.close())
+            finally:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(timeout=5)
+            self._loop.close()
+
+    def __enter__(self) -> "DocIntelligence":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def create_knowledge_base(self, name: str, **kwargs) -> KnowledgeBaseInfo:
+        return self._run(self._async_client.create_knowledge_base(name, **kwargs))
+
+    def get_knowledge_base(self, kb_id: str) -> KnowledgeBaseInfo:
+        return self._run(self._async_client.get_knowledge_base(kb_id))
+
+    def get_knowledge_base_by_name(self, name: str) -> Optional[KnowledgeBaseInfo]:
+        return self._run(self._async_client.get_knowledge_base_by_name(name))
+
+    def list_knowledge_bases(self) -> List[KnowledgeBaseInfo]:
+        return self._run(self._async_client.list_knowledge_bases())
+
+    def update_knowledge_base(self, kb_id: str, **kwargs) -> KnowledgeBaseInfo:
+        return self._run(self._async_client.update_knowledge_base(kb_id, **kwargs))
+
+    def delete_knowledge_base(self, kb_id: str) -> None:
+        self._run(self._async_client.delete_knowledge_base(kb_id))
+
+    def upload_document(
+        self, kb_id: str, source: Union[Path, str, bytes, BinaryIO], **kwargs
+    ) -> DocumentInfo:
+        return self._run(self._async_client.upload_document(kb_id, source, **kwargs))
+
+    def upload_text(self, kb_id: str, text: str, **kwargs) -> DocumentInfo:
+        return self._run(self._async_client.upload_text(kb_id, text, **kwargs))
+
+    def ingest_directory(
+        self, kb_id: str, directory: Union[Path, str], **kwargs
+    ) -> List[DocumentInfo]:
+        return self._run(
+            self._async_client.ingest_directory(kb_id, directory, **kwargs)
+        )
+
+    def list_documents(self, kb_id: str) -> List[DocumentInfo]:
+        return self._run(self._async_client.list_documents(kb_id))
+
+    def get_document(
+        self, document_id: str, kb_id: Optional[str] = None
+    ) -> DocumentInfo:
+        return self._run(self._async_client.get_document(document_id, kb_id=kb_id))
+
+    def delete_document(self, document_id: str, kb_id: Optional[str] = None) -> None:
+        self._run(self._async_client.delete_document(document_id, kb_id=kb_id))
+
+    def search(self, kb_id: str, query: str, **kwargs) -> SearchResponse:
+        return self._run(self._async_client.search(kb_id, query, **kwargs))
+
+    def chat(
+        self,
+        kb_id: str,
+        messages: Union[str, Sequence[Union[ChatMessage, Dict[str, str]]]],
+        **kwargs,
+    ) -> ChatResponse:
+        return self._run(self._async_client.chat(kb_id, messages, **kwargs))
+
+    def chat_stream(
+        self,
+        kb_id: str,
+        messages: Union[str, Sequence[Union[ChatMessage, Dict[str, str]]]],
+        **kwargs,
+    ) -> Iterator[ChatStreamChunk]:
+        """Synchronously iterate over streaming chat chunks."""
+        q: queue.SimpleQueue = queue.SimpleQueue()
+        sentinel = object()
+
+        async def _produce() -> None:
+            try:
+                async for item in self._async_client.chat_stream(
+                    kb_id, messages, **kwargs
+                ):
+                    q.put((None, item))
+            except Exception as exc:
+                q.put((exc, None))
+            finally:
+                q.put((None, sentinel))
+
+        asyncio.run_coroutine_threadsafe(_produce(), self._loop)
+        while True:
+            exc, item = q.get()
+            if exc is not None:
+                raise exc
+            if item is sentinel:
+                break
+            yield item
+
+    def list_conversations(self, kb_id: str) -> List[ConversationSummary]:
+        return self._run(self._async_client.list_conversations(kb_id))
+
+    def get_conversation(
+        self, conversation_id: str, kb_id: Optional[str] = None
+    ) -> ConversationDetail:
+        return self._run(
+            self._async_client.get_conversation(conversation_id, kb_id=kb_id)
+        )
+
+    def delete_conversation(
+        self, conversation_id: str, kb_id: Optional[str] = None
+    ) -> None:
+        self._run(
+            self._async_client.delete_conversation(conversation_id, kb_id=kb_id)
+        )

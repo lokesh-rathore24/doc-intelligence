@@ -39,9 +39,10 @@ logs/
 .env
 .env.local
 
-# Database
+# Database and local uploaded files
 *.sqlite3
 *.db
+data/
 
 # OS specific
 .DS_Store

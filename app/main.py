@@ -1,5 +1,11 @@
+"""FastAPI application entrypoint wrapping the Document Intelligence library."""
+
+from __future__ import annotations
+
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import uvicorn
 from dotenv import load_dotenv
@@ -7,46 +13,63 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
-from app.db.database import init_db
-from app.middlewares.sql_middleware import SQLAlchemyMiddleware
-from app.services.document_processor import DocumentProcessor
+from doc_intelligence import AsyncDocIntelligence, DocIntelligenceConfig
 
-# Load environment variables from .env file
 load_dotenv()
 
-
-# Configure logging
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
 
 
+async def _seed_sample_kb_if_enabled(client: AsyncDocIntelligence) -> None:
+    """Optionally ingest ./sample_data into a sample KB when LOAD_SAMPLE_DATA=true."""
+    if os.getenv("LOAD_SAMPLE_DATA", "false").lower() not in ("1", "true", "yes"):
+        return
+
+    sample_dir = Path("./sample_data")
+    if not sample_dir.exists():
+        logger.warning("LOAD_SAMPLE_DATA=true but ./sample_data does not exist")
+        return
+
+    kb_name = os.getenv("SAMPLE_KB_NAME", "Sample Knowledge Base")
+    existing = await client.get_knowledge_base_by_name(kb_name)
+    if existing is None:
+        kb = await client.create_knowledge_base(
+            kb_name,
+            description="Sample documentation seeded on startup",
+        )
+        logger.info("Created sample KB '%s' (%s), ingesting documents...", kb.name, kb.id)
+        await client.ingest_directory(kb.id, sample_dir)
+    else:
+        logger.info("Sample KB '%s' already exists, skipping seeding", kb_name)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup and shutdown events."""
-    # Startup
-    logger.info("Initializing database...")
-    await init_db()
+    """Initialize and tear down the shared AsyncDocIntelligence instance."""
+    config = DocIntelligenceConfig.from_env()
+    client = AsyncDocIntelligence(config)
+    await client.initialize()
+    app.state.doc_intel = client
+    logger.info("Document Intelligence API initialized (db=%s)", config.database_url)
 
-    logger.info("Processing documents from sample_data folder...")
-    await DocumentProcessor().process_sample_documents("./sample_data")
+    await _seed_sample_kb_if_enabled(client)
 
-    yield
-
-    # Shutdown (if needed)
-    logger.info("Shutting down...")
+    try:
+        yield
+    finally:
+        logger.info("Shutting down Document Intelligence API...")
+        await client.close()
 
 
 app = FastAPI(
-    title="Docsum RAG Pipeline API",
-    description="API for the RAG Pipeline technical challenge",
-    version="0.1.0",
+    title="Document Intelligence API",
+    description="API for creating knowledge bases, uploading documents, and chatting over knowledge with AI.",
+    version="0.2.0",
     lifespan=lifespan,
 )
-
-# Add SQLAlchemy middleware first (before CORS)
-app.add_middleware(SQLAlchemyMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -56,20 +79,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include API routes
-app.include_router(router, prefix="/api/v1", tags=["RAG"])
+app.include_router(router, prefix="/api/v1", tags=["Document Intelligence"])
 
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint to verify the API is running."""
+    """Health check endpoint."""
     return {"status": "ok", "version": app.version}
 
 
 @app.get("/")
 async def root():
-    """Redirect to the API documentation."""
-    return {"message": "Welcome to the RAG Pipeline API", "docs_url": "/docs"}
+    """API root with documentation pointer."""
+    return {
+        "message": "Welcome to the Document Intelligence API",
+        "version": app.version,
+        "docs_url": "/docs",
+    }
 
 
 if __name__ == "__main__":

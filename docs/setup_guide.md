@@ -1,56 +1,42 @@
-## Setup Instructions
+# Setup Guide
 
 ### Prerequisites
 
-- Python 3.8 or higher
-- OpenAI API key
+- Python 3.9 or higher
+- OpenAI API key (required for embeddings, LLM chunking, and AI chat)
 
 ### Installation
 
-1. **Install dependencies:**
+1. **Install the package and extras:**
    ```bash
+   pip install -e ".[all]"
+   # or:
    pip install -r requirements.txt
    ```
 
-2. **Set environment variables:**
-   Create a `.env` file in the project root:
+2. **Configure environment variables (`.env` or shell):**
    ```bash
    OPENAI_API_KEY=your_openai_api_key_here
+   DATABASE_URL=sqlite+aiosqlite:///./data/rag_pipeline.db
+   DOC_INTEL_STORAGE_DIR=./data/uploads
+   # Optional: seed ./sample_data on API startup
+   LOAD_SAMPLE_DATA=false
    ```
 
-   Or export it:
-   ```bash
-   export OPENAI_API_KEY=your_openai_api_key_here
-   ```
-
-3. **Run the application:**
-   ```bash
-   python -m app.main
-   ```
-
-   Or using uvicorn directly:
+3. **Run the FastAPI backend:**
    ```bash
    uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
    ```
+   - Swagger UI: `http://localhost:8000/docs`
+   - Health check: `http://localhost:8000/health`
 
-4. **Access the API:**
-   - API Documentation: http://localhost:8000/docs
-   - Health Check: http://localhost:8000/health
+4. **Run the Streamlit UI:**
+   ```bash
+   streamlit run streamlit_app.py
+   ```
 
-### First Run
+### Testing
 
-On first startup, the application will:
-1. Initialize the SQLite database (`rag_pipeline.db`)
-2. Process all PDF files in the `sample_data/` folder
-3. Extract text, chunk, generate embeddings, and store in database
-4. This may take a few minutes depending on the number and size of PDFs
-
-Subsequent runs will skip already processed documents.
-
-
-## Testing
-
-Run tests with:
 ```bash
 pytest tests/
 ```

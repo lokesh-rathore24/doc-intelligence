@@ -1,476 +1,434 @@
 """
-RAG Pipeline Chat - Streamlit App
+Document Intelligence Studio - Streamlit UI
 
-To run this app, use:
+Run with:
     streamlit run streamlit_app.py
-
-Do not run with: python streamlit_app.py
 """
 
+from __future__ import annotations
+
 import json
-import logging
-from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 import streamlit as st
 
-logger = logging.getLogger(__name__)
-# Page configuration
-st.set_page_config(page_title="RAG Pipeline Chat", page_icon="💬", layout="wide")
-
-# API Configuration
-API_BASE_URL = st.sidebar.text_input(
-    "API Base URL",
-    value="http://localhost:8000",
-    help="Base URL of the RAG Pipeline API",
+st.set_page_config(
+    page_title="Document Intelligence",
+    page_icon="📚",
+    layout="wide",
 )
 
-# Initialize session state
-if "conversation_id" not in st.session_state:
-    st.session_state.conversation_id = None
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "conversation_history" not in st.session_state:
-    st.session_state.conversation_history = []
-
-
-def send_chat_request(
-    query: str, conversation_id: Optional[str] = None, temperature: float = 0.7
+# ------------------------------------------------------------------
+# Session State Defaults
+# ------------------------------------------------------------------
+for key, default in (
+    ("selected_kb_id", None),
+    ("conversation_id", None),
+    ("messages", []),
+    ("conversation_history", []),
 ):
-    """Send a chat request to the API with proper conversation history."""
-    url = f"{API_BASE_URL}/api/v1/chat"
+    if key not in st.session_state:
+        st.session_state[key] = default
 
-    # Build messages list with full conversation history
-    messages = []
 
-    # Add all conversation history from session state
-    if st.session_state.conversation_history:
-        for msg in st.session_state.conversation_history:
-            messages.append(
-                {"role": msg.get("role", "user"), "content": msg.get("content", "")}
-            )
-
-    # Add current query as the last message
-    messages.append({"role": "user", "content": query})
-
-    payload = {
-        "messages": messages,
-        "conversation_id": conversation_id,
-        "temperature": temperature,
-        "use_knowledge_base": True,
-    }
-
+def api_request(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    timeout: int = 30,
+    **kwargs,
+) -> Optional[Any]:
+    url = f"{base_url.rstrip('/')}{path}"
     try:
-        http_response = requests.post(url, json=payload, timeout=60)
-        http_response.raise_for_status()
-        try:
-            response_data = http_response.json()
-            logger.debug(
-                f"API Response received: {json.dumps(response_data, indent=2)}"
-            )
-            return response_data
-        except json.JSONDecodeError as json_error:
-            logger.error(f"Error decoding JSON response: {json_error}")
-            st.error(f"Error decoding API response: {str(json_error)}")
-            st.error(
-                f"Response text: {http_response.text[:500]}"
-            )  # Show first 500 chars
-            return None
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error calling API: {str(e)}")
-        st.error(f"Error calling API: {str(e)}")
-        if hasattr(e, "response") and e.response is not None:
+        resp = requests.request(method, url, timeout=timeout, **kwargs)
+        resp.raise_for_status()
+        if resp.content:
+            return resp.json()
+        return {}
+    except requests.exceptions.RequestException as exc:
+        detail = str(exc)
+        if getattr(exc, "response", None) is not None:
             try:
-                error_detail = e.response.json()
-                logger.error(f"Error details: {json.dumps(error_detail, indent=2)}")
-                st.error(f"Error details: {json.dumps(error_detail, indent=2)}")
-            except Exception as parse_error:
-                logger.error(f"Error parsing error response: {parse_error}")
-                st.error(f"Response text: {e.response.text}")
+                detail = exc.response.json().get("detail", detail)
+            except Exception:
+                detail = exc.response.text or detail
+        st.error(f"API error: {detail}")
         return None
 
 
-def get_conversation_history(conversation_id: str):
-    """Get conversation history from API."""
-    url = f"{API_BASE_URL}/api/v1/conversations/{conversation_id}"
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        st.error(f"Error fetching conversation history: {str(e)}")
-        return None
+def stream_chat_events(
+    base_url: str, kb_id: str, payload: Dict[str, Any]
+):
+    """Yield text deltas from SSE stream and store final metadata in session_state."""
+    url = f"{base_url.rstrip('/')}/api/v1/knowledge-bases/{kb_id}/chat"
+    st.session_state._last_stream_meta = {}
+    with requests.post(url, json=payload, stream=True, timeout=120) as resp:
+        resp.raise_for_status()
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data: "):
+                continue
+            chunk = json.loads(raw_line[6:])
+            if "error" in chunk:
+                raise RuntimeError(chunk["error"])
+            if chunk.get("delta"):
+                yield chunk["delta"]
+            if chunk.get("done"):
+                st.session_state._last_stream_meta = chunk
 
 
-def list_conversations():
-    """List all conversations from API."""
-    url = f"{API_BASE_URL}/api/v1/conversations"
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        st.error(f"Error fetching conversations: {str(e)}")
-        return None
+def render_sources(sources: List[Dict[str, Any]], expanded: bool = False) -> None:
+    if not sources:
+        return
+    with st.expander(f"📎 Sources ({len(sources)})", expanded=expanded):
+        for idx, src in enumerate(sources, 1):
+            score = src.get("similarity_score")
+            score_str = f"{score:.3f}" if isinstance(score, (int, float)) else "N/A"
+            st.markdown(
+                f"**{idx}. {src.get('document_filename', 'Unknown')}** "
+                f"(chunk `{src.get('chunk_index', 'N/A')}`, score `{score_str}`)"
+            )
+            if src.get("text_preview"):
+                st.caption(src["text_preview"])
 
 
-def list_documents():
-    """List all documents in the knowledge base."""
-    url = f"{API_BASE_URL}/api/v1/documents"
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        st.error(f"Error fetching documents: {str(e)}")
-        return None
+def render_usage(usage: Optional[Dict[str, int]]) -> None:
+    if not usage:
+        return
+    with st.expander("📊 Token Usage", expanded=False):
+        cols = st.columns(3)
+        cols[0].metric("Prompt", usage.get("prompt_tokens", 0))
+        cols[1].metric("Completion", usage.get("completion_tokens", 0))
+        cols[2].metric("Total", usage.get("total_tokens", 0))
 
 
-# Sidebar
+# ------------------------------------------------------------------
+# Sidebar: Knowledge Bases, Document Upload & Conversations
+# ------------------------------------------------------------------
 with st.sidebar:
-    st.header("⚙️ Settings")
-
-    temperature = st.slider(
-        "Temperature",
-        min_value=0.0,
-        max_value=2.0,
-        value=0.7,
-        step=0.1,
-        help="Controls randomness in responses. Lower = more focused, Higher = more creative",
-    )
+    st.header("🔌 Connection")
+    API_BASE_URL = st.text_input("API Base URL", value="http://localhost:8000")
 
     st.divider()
+    st.header("📚 Knowledge Bases")
 
-    st.header("📚 Knowledge Base")
-
-    if st.button("📋 List Documents"):
-        with st.spinner("Loading documents..."):
-            docs = list_documents()
-            if docs:
-                st.success(f"Found {docs.get('total', 0)} documents")
-                for doc in docs.get("documents", []):
-                    with st.expander(doc.get("filename", "Unknown")):
-                        st.write(f"**ID:** {doc.get('id', 'N/A')}")
-                        st.write(f"**Uploaded:** {doc.get('uploaded_at', 'N/A')}")
-                        if doc.get("metadata"):
-                            st.json(doc["metadata"])
-
-    st.divider()
-
-    st.header("💬 Conversations")
-
-    # Load conversations - refresh if needed or if button clicked
-    should_refresh = (
-        "all_conversations" not in st.session_state
-        or st.button("🔄 Refresh Conversations")
-        or st.session_state.get("_refresh_conversations", False)
+    kb_data = api_request(API_BASE_URL, "GET", "/api/v1/knowledge-bases")
+    knowledge_bases: List[Dict[str, Any]] = (
+        kb_data.get("knowledge_bases", []) if kb_data else []
     )
 
-    if should_refresh:
-        with st.spinner("Loading conversations..."):
-            conversations_data = list_conversations()
-            if conversations_data:
-                st.session_state.all_conversations = conversations_data.get(
-                    "conversations", []
-                )
-            else:
-                st.session_state.all_conversations = []
-        # Reset the refresh flag
-        st.session_state._refresh_conversations = False
-        # Reset refresh count when we successfully refresh
-        if should_refresh:
-            st.session_state._refresh_count = 0
+    with st.expander("➕ Create Knowledge Base", expanded=not bool(knowledge_bases)):
+        with st.form("create_kb_form", clear_on_submit=True):
+            new_name = st.text_input("Name", placeholder="e.g. Product Contracts")
+            new_desc = st.text_input(
+                "Description", placeholder="Optional description"
+            )
+            new_prompt = st.text_area(
+                "Custom System Prompt (optional)",
+                placeholder="Leave blank to use default Document Intelligence prompt",
+                height=80,
+            )
+            col_a, col_b = st.columns(2)
+            new_strategy = col_a.selectbox(
+                "Chunking", options=["recursive", "llm"], index=0
+            )
+            new_model = col_b.text_input("LLM Model", value="gpt-3.5-turbo")
+            submitted = st.form_submit_button("Create Knowledge Base")
+            if submitted:
+                if not new_name.strip():
+                    st.warning("Knowledge base name is required.")
+                else:
+                    created = api_request(
+                        API_BASE_URL,
+                        "POST",
+                        "/api/v1/knowledge-bases",
+                        json={
+                            "name": new_name.strip(),
+                            "description": new_desc.strip() or None,
+                            "system_prompt": new_prompt.strip() or None,
+                            "chunking_strategy": new_strategy,
+                            "llm_model": new_model.strip() or "gpt-3.5-turbo",
+                        },
+                    )
+                    if created:
+                        st.session_state.selected_kb_id = created["id"]
+                        st.session_state.conversation_id = None
+                        st.session_state.messages = []
+                        st.session_state.conversation_history = []
+                        st.success(f"Created '{created['name']}'")
+                        st.rerun()
 
-    conversations = st.session_state.get("all_conversations", [])
-
-    if conversations:
-        st.success(f"Found {len(conversations)} conversation(s)")
-
-        # Format conversation options with better display
-        def format_conversation_option(idx):
-            if idx == 0:
-                return "🆕 New Conversation"
-            conv = conversations[idx - 1]
-            preview = conv.get("preview", "No messages")[:40]
-            updated = conv.get("updated_at", "")
-            if updated:
-                try:
-                    if isinstance(updated, str):
-                        updated_dt = datetime.fromisoformat(
-                            updated.replace("Z", "+00:00")
-                        )
-                    else:
-                        updated_dt = updated
-                    updated_str = updated_dt.strftime("%m/%d %H:%M")
-                except Exception as e:
-                    logger.error(f"Error formatting conversation date: {e}")
-                    updated_str = str(updated)[:10]
-            else:
-                updated_str = "N/A"
-            return f"💬 {conv['conversation_id'][:8]}... | {updated_str} | {preview}"
-
-        # Find current conversation index
-        current_idx = 0
-        current_conv_in_list = False
-        if st.session_state.conversation_id:
-            for idx, conv in enumerate(conversations):
-                if conv["conversation_id"] == st.session_state.conversation_id:
-                    current_idx = idx + 1
-                    current_conv_in_list = True
-                    break
-
-        # If we have a conversation_id but it's not in the list, refresh the list once
-        # Use a counter to prevent infinite refresh loops
-        refresh_count = st.session_state.get("_refresh_count", 0)
-        if (
-            st.session_state.conversation_id
-            and not current_conv_in_list
-            and refresh_count < 2
-        ):
-            st.session_state._refresh_conversations = True
-            st.session_state._refresh_count = refresh_count + 1
+    active_kb: Optional[Dict[str, Any]] = None
+    if knowledge_bases:
+        kb_ids = [kb["id"] for kb in knowledge_bases]
+        kb_labels = {
+            kb["id"]: f"{kb['name']} ({kb.get('document_count', 0)} docs)"
+            for kb in knowledge_bases
+        }
+        default_idx = (
+            kb_ids.index(st.session_state.selected_kb_id)
+            if st.session_state.selected_kb_id in kb_ids
+            else 0
+        )
+        chosen_kb_id = st.selectbox(
+            "Active Knowledge Base",
+            options=kb_ids,
+            index=default_idx,
+            format_func=lambda k: kb_labels.get(k, k),
+        )
+        if chosen_kb_id != st.session_state.selected_kb_id:
+            st.session_state.selected_kb_id = chosen_kb_id
+            st.session_state.conversation_id = None
+            st.session_state.messages = []
+            st.session_state.conversation_history = []
             st.rerun()
-        elif current_conv_in_list:
-            # Reset refresh count when conversation is found
-            st.session_state._refresh_count = 0
 
-        # Conversation selector
-        selected_conv = st.selectbox(
-            "Select Conversation",
-            options=range(len(conversations) + 1),
-            format_func=format_conversation_option,
-            index=current_idx,
-            key="conversation_selector",
+        active_kb = next(
+            (kb for kb in knowledge_bases if kb["id"] == chosen_kb_id), None
         )
 
-        # Handle conversation selection - only reset if user explicitly selects "New Conversation"
-        # Don't auto-reset if we have an active conversation_id that's not in the list yet
-        if selected_conv == 0:  # New Conversation
-            # Only clear if we had an active conversation that WAS in the list
-            # This means the user explicitly selected "New Conversation"
-            # If current_conv_in_list is False, it means the conversation was just created
-            # and isn't in the list yet, so don't reset
-            if st.session_state.conversation_id and current_conv_in_list:
-                # User explicitly selected "New Conversation" - clear state
+        if st.button("🗑️ Delete Active KB", use_container_width=True):
+            if api_request(
+                API_BASE_URL, "DELETE", f"/api/v1/knowledge-bases/{chosen_kb_id}"
+            ):
+                st.session_state.selected_kb_id = None
                 st.session_state.conversation_id = None
                 st.session_state.messages = []
                 st.session_state.conversation_history = []
-                st.session_state._refresh_count = 0
                 st.rerun()
-        else:
-            selected_conversation = conversations[selected_conv - 1]
-            selected_conv_id = selected_conversation["conversation_id"]
+    else:
+        st.info("Create a knowledge base above to start uploading documents.")
 
-            # If different conversation selected, load it
-            if st.session_state.conversation_id != selected_conv_id:
-                st.session_state.conversation_id = selected_conv_id
-                with st.spinner("Loading conversation history..."):
-                    history = get_conversation_history(selected_conv_id)
-                    if history:
-                        # Update conversation history
-                        st.session_state.conversation_history = [
-                            {"role": msg["role"], "content": msg["content"]}
-                            for msg in history.get("messages", [])
-                        ]
-                        # Update messages for display
-                        st.session_state.messages = [
-                            {"role": msg["role"], "content": msg["content"]}
-                            for msg in history.get("messages", [])
-                        ]
+    docs_in_kb: List[Dict[str, Any]] = []
+    selected_doc_ids: List[str] = []
+
+    if active_kb:
+        st.divider()
+        st.header("📄 Upload Documents")
+        uploads = st.file_uploader(
+            "Add files to active KB",
+            type=["pdf", "md", "markdown", "txt", "csv", "html", "htm", "json", "docx"],
+            accept_multiple_files=True,
+        )
+        if uploads and st.button("⬆️ Upload & Index", use_container_width=True):
+            files_payload = [
+                ("files", (f.name, f.getvalue(), f.type or "application/octet-stream"))
+                for f in uploads
+            ]
+            with st.spinner(f"Indexing {len(uploads)} document(s)..."):
+                res = api_request(
+                    API_BASE_URL,
+                    "POST",
+                    f"/api/v1/knowledge-bases/{active_kb['id']}/documents",
+                    files=files_payload,
+                    timeout=180,
+                )
+            if res:
+                st.success(f"Uploaded {res.get('uploaded', 0)} document(s).")
+                st.rerun()
+
+        docs_resp = api_request(
+            API_BASE_URL,
+            "GET",
+            f"/api/v1/knowledge-bases/{active_kb['id']}/documents",
+        )
+        docs_in_kb = docs_resp.get("documents", []) if docs_resp else []
+
+        with st.expander(f"📂 Documents ({len(docs_in_kb)})", expanded=False):
+            if not docs_in_kb:
+                st.caption("No documents uploaded yet.")
+            for doc in docs_in_kb:
+                c1, c2 = st.columns([4, 1])
+                c1.markdown(
+                    f"**{doc['filename']}**  \n"
+                    f"`{doc['status']}` · {doc.get('chunk_count', 0)} chunks"
+                )
+                if c2.button("✖", key=f"del_doc_{doc['id']}", help="Delete document"):
+                    if api_request(
+                        API_BASE_URL,
+                        "DELETE",
+                        f"/api/v1/knowledge-bases/{active_kb['id']}/documents/{doc['id']}",
+                    ):
                         st.rerun()
 
-        # Show active conversation info
-        if st.session_state.conversation_id:
-            current_conv = next(
-                (
-                    c
-                    for c in conversations
-                    if c["conversation_id"] == st.session_state.conversation_id
-                ),
-                None,
+        st.divider()
+        st.header("⚙️ Chat Settings")
+        temperature = st.slider("Temperature", 0.0, 2.0, 0.7, 0.1)
+        use_kb = st.toggle("Use Knowledge Base (RAG)", value=True)
+        stream_mode = st.toggle("Stream Responses", value=True)
+        if docs_in_kb and use_kb:
+            doc_map = {d["id"]: d["filename"] for d in docs_in_kb}
+            selected_doc_ids = st.multiselect(
+                "Filter to specific documents (optional)",
+                options=list(doc_map.keys()),
+                format_func=lambda did: doc_map.get(did, did),
             )
-            if current_conv:
-                with st.expander("📋 Active Conversation Details", expanded=False):
-                    st.write(f"**ID:** `{current_conv['conversation_id']}`")
-                    st.write(f"**Created:** {current_conv.get('created_at', 'N/A')}")
-                    st.write(f"**Updated:** {current_conv.get('updated_at', 'N/A')}")
-                    st.write(f"**Messages:** {current_conv.get('message_count', 0)}")
+
+        st.divider()
+        st.header("💬 Conversations")
+        conv_resp = api_request(
+            API_BASE_URL,
+            "GET",
+            f"/api/v1/knowledge-bases/{active_kb['id']}/conversations",
+        )
+        convs = conv_resp.get("conversations", []) if conv_resp else []
+
+        if st.button("🆕 New Chat", use_container_width=True):
+            st.session_state.conversation_id = None
+            st.session_state.messages = []
+            st.session_state.conversation_history = []
+            st.rerun()
+
+        if convs:
+            conv_options = [None] + [c["conversation_id"] for c in convs]
+            conv_labels = {
+                c["conversation_id"]: f"{(c.get('title') or c['preview'])[:32]} ({c['message_count']})"
+                for c in convs
+            }
+            conv_labels[None] = "— Select previous chat —"
+            idx = (
+                conv_options.index(st.session_state.conversation_id)
+                if st.session_state.conversation_id in conv_options
+                else 0
+            )
+            picked = st.selectbox(
+                "History",
+                options=conv_options,
+                index=idx,
+                format_func=lambda cid: conv_labels.get(cid, str(cid)),
+            )
+            if picked and picked != st.session_state.conversation_id:
+                detail = api_request(
+                    API_BASE_URL, "GET", f"/api/v1/conversations/{picked}"
+                )
+                if detail:
+                    st.session_state.conversation_id = picked
+                    msgs = detail.get("messages", [])
+                    st.session_state.messages = [
+                        {
+                            "role": m["role"],
+                            "content": m["content"],
+                            "sources": (m.get("metadata") or {}).get("sources", []),
+                            "usage": (m.get("metadata") or {}).get("usage"),
+                        }
+                        for m in msgs
+                    ]
+                    st.session_state.conversation_history = [
+                        {"role": m["role"], "content": m["content"]} for m in msgs
+                    ]
+                    st.rerun()
     else:
-        st.info("No conversations yet. Start chatting to create one!")
-
-    st.divider()
-
-    if st.button("🗑️ Clear Chat"):
-        st.session_state.messages = []
-        st.rerun()
+        temperature = 0.7
+        use_kb = True
+        stream_mode = False
 
 
-# Main content
-st.title("💬 RAG Pipeline Chat")
-st.markdown(
-    "Ask questions about your documents and get AI-powered answers with source citations."
+# ------------------------------------------------------------------
+# Main Chat Area
+# ------------------------------------------------------------------
+st.title("📚 Document Intelligence")
+
+if not active_kb:
+    st.info(
+        "Create or select a Knowledge Base in the sidebar, upload documents, and start chatting."
+    )
+    st.stop()
+
+st.caption(
+    f"**Knowledge Base:** {active_kb['name']} · "
+    f"Model: `{active_kb['llm_model']}` · "
+    f"Chunking: `{active_kb['chunking_strategy']}` · "
+    f"Documents: `{len(docs_in_kb)}`"
 )
+if active_kb.get("description"):
+    st.markdown(active_kb["description"])
 
-# Display chat messages
-chat_container = st.container()
-with chat_container:
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+        if msg["role"] == "assistant":
+            render_sources(msg.get("sources", []), expanded=False)
+            render_usage(msg.get("usage"))
 
-            # Show sources if available
-            if (
-                message["role"] == "assistant"
-                and "sources" in message
-                and message["sources"]
-            ):
-                with st.expander("📎 Sources", expanded=False):
-                    for idx, source in enumerate(message["sources"], 1):
-                        st.markdown(
-                            f"**Source {idx}:** {source.get('document_filename', 'Unknown')}"
-                        )
-                        st.markdown(
-                            f"- **Similarity Score:** {source.get('similarity_score', 0):.3f}"
-                        )
-                        st.markdown(
-                            f"- **Chunk Index:** {source.get('chunk_index', 'N/A')}"
-                        )
-                        st.markdown(
-                            f"- **Preview:** {source.get('text_preview', 'N/A')}"
-                        )
-                        st.divider()
-
-            # Show usage if available
-            if message["role"] == "assistant" and "usage" in message:
-                with st.expander("📊 Token Usage", expanded=False):
-                    usage = message["usage"]
-                    st.metric("Prompt Tokens", usage.get("prompt_tokens", 0))
-                    st.metric("Completion Tokens", usage.get("completion_tokens", 0))
-                    st.metric("Total Tokens", usage.get("total_tokens", 0))
-
-# Chat input
-if prompt := st.chat_input("Ask a question about your documents..."):
-    # Add user message to chat
+if prompt := st.chat_input(f"Ask anything about '{active_kb['name']}'..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
-
-    # Display user message
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Send request to API
+    payload_messages = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.conversation_history
+    ] + [{"role": "user", "content": prompt}]
+
+    payload: Dict[str, Any] = {
+        "messages": payload_messages,
+        "conversation_id": st.session_state.conversation_id,
+        "use_knowledge_base": use_kb,
+        "temperature": temperature,
+        "stream": stream_mode,
+    }
+    if selected_doc_ids:
+        payload["filters"] = {"document_ids": selected_doc_ids}
+
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            response = send_chat_request(
-                query=prompt,
-                conversation_id=st.session_state.conversation_id,
-                temperature=temperature,
-            )
-
-            if response:
-                # Update conversation ID and refresh conversation list if new conversation created
-                new_conversation_id = response.get("conversation_id")
-                if not st.session_state.conversation_id:
-                    st.session_state.conversation_id = new_conversation_id
-                    # Mark that we need to refresh the conversation list
-                    st.session_state._refresh_conversations = True
-                elif st.session_state.conversation_id != new_conversation_id:
-                    # Conversation ID changed (shouldn't happen, but handle it)
-                    st.session_state.conversation_id = new_conversation_id
-                    st.session_state._refresh_conversations = True
-
-                # Get assistant message - handle nested structure from ChatResponse
-                assistant_message = None
-                if "message" in response:
-                    # Standard structure: response.message.content
-                    message_obj = response.get("message", {})
-                    if isinstance(message_obj, dict):
-                        assistant_message = message_obj.get("content")
-                    else:
-                        # If message is not a dict (shouldn't happen with FastAPI), try attribute access
-                        assistant_message = getattr(message_obj, "content", None)
-
-                # Fallback: try alternative response structures
-                if not assistant_message:
-                    if "content" in response:
-                        assistant_message = response.get("content")
-                    elif "response" in response:
-                        assistant_message = response.get("response")
-
-                # Final fallback with helpful error message
-                if not assistant_message:
-                    logger.error(
-                        f"Unable to parse response. Keys: {list(response.keys())}"
-                    )
-                    st.error(
-                        "Unable to parse response from API. Please check the API response format."
-                    )
-                    assistant_message = (
-                        "Error: No response content found in API response."
-                    )
-                else:
-                    st.markdown(assistant_message)
-
-                # Add assistant message to chat
+        if stream_mode:
+            try:
+                answer = st.write_stream(
+                    stream_chat_events(API_BASE_URL, active_kb["id"], payload)
+                )
+                meta = st.session_state.get("_last_stream_meta", {})
+                st.session_state.conversation_id = meta.get(
+                    "conversation_id", st.session_state.conversation_id
+                )
+                sources = meta.get("sources") or []
+                usage = meta.get("usage")
+                render_sources(sources, expanded=True)
+                render_usage(usage)
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
-                        "content": assistant_message,
-                        "sources": response.get("sources", []),
-                        "usage": response.get("usage", {}),
+                        "content": answer,
+                        "sources": sources,
+                        "usage": usage,
                     }
                 )
-
-                # Update conversation history
-                st.session_state.conversation_history.append(
-                    {"role": "user", "content": prompt}
+                st.session_state.conversation_history.extend(
+                    [
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": answer},
+                    ]
                 )
-                st.session_state.conversation_history.append(
-                    {"role": "assistant", "content": assistant_message}
+            except Exception as exc:
+                st.error(f"Streaming error: {exc}")
+        else:
+            with st.spinner("Thinking..."):
+                resp = api_request(
+                    API_BASE_URL,
+                    "POST",
+                    f"/api/v1/knowledge-bases/{active_kb['id']}/chat",
+                    json=payload,
+                    timeout=90,
                 )
-
-                # Show sources
-                sources = response.get("sources", [])
-                if sources:
-                    with st.expander("📎 Sources", expanded=True):
-                        for idx, source in enumerate(sources, 1):
-                            st.markdown(
-                                f"**Source {idx}:** {source.get('document_filename', 'Unknown')}"
-                            )
-                            st.markdown(
-                                f"- **Similarity Score:** {source.get('similarity_score', 0):.3f}"
-                            )
-                            st.markdown(
-                                f"- **Chunk Index:** {source.get('chunk_index', 'N/A')}"
-                            )
-                            st.markdown(
-                                f"- **Preview:** {source.get('text_preview', 'N/A')}"
-                            )
-                            st.divider()
-
-                # Show usage
-                usage = response.get("usage", {})
-                if usage:
-                    with st.expander("📊 Token Usage", expanded=False):
-                        st.metric("Prompt Tokens", usage.get("prompt_tokens", 0))
-                        st.metric(
-                            "Completion Tokens", usage.get("completion_tokens", 0)
-                        )
-                        st.metric("Total Tokens", usage.get("total_tokens", 0))
-            else:
-                st.error(
-                    "Failed to get response from API. Please check the API connection and try again."
+            if resp:
+                st.session_state.conversation_id = resp["conversation_id"]
+                answer = resp["message"]["content"]
+                sources = resp.get("sources", [])
+                usage = resp.get("usage")
+                st.markdown(answer)
+                render_sources(sources, expanded=True)
+                render_usage(usage)
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": answer,
+                        "sources": sources,
+                        "usage": usage,
+                    }
                 )
-
-    st.rerun()
-
-# Footer
-st.divider()
-st.markdown(
-    """
-    <div style='text-align: center; color: gray;'>
-        <small>RAG Pipeline API Chat Interface | Built with Streamlit</small>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+                st.session_state.conversation_history.extend(
+                    [
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": answer},
+                    ]
+                )
