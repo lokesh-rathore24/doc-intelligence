@@ -196,7 +196,7 @@ async def _run_background_ingestion(
     client: AsyncDocIntelligence,
     kb_id: str,
     doc_id: str,
-    data: bytes,
+    data: Optional[bytes],
     chunking_strategy: Optional[str],
     metadata: Optional[Dict[str, Any]],
 ) -> None:
@@ -252,8 +252,11 @@ async def upload_documents(
         )
         uploaded_docs: List[DocumentInfo] = []
         for upload in files:
-            raw_bytes = await upload.read()
             filename = upload.filename or "document.txt"
+            try:
+                raw_bytes = await upload.read()
+            finally:
+                await upload.close()
 
             if async_process:
                 doc_info, raw_data, should_process = (
@@ -265,6 +268,7 @@ async def upload_documents(
                         deduplicate=deduplicate,
                     )
                 )
+                del raw_bytes
                 if should_process:
                     background_tasks.add_task(
                         _run_background_ingestion,
@@ -285,6 +289,7 @@ async def upload_documents(
                     chunking_strategy=chunking_strategy,
                     deduplicate=deduplicate,
                 )
+                del raw_bytes
                 uploaded_docs.append(doc_info)
 
         return UploadDocumentsResponse(

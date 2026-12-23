@@ -1428,3 +1428,119 @@ async def test_pipeline_emits_logs_without_leaking_secrets(tmp_path: Path, caplo
     full_log_text = "\n".join(r.getMessage() for r in caplog.records)
     assert secret_key not in full_log_text
     assert "Logged KB" in full_log_text
+
+
+@pytest.mark.asyncio
+async def test_vector_store_compact_cache_lru_eviction_and_streaming_batches(
+    tmp_path: Path, monkeypatch
+):
+    # Env parsing for DOC_INTEL_VECTOR_CACHE_MAX_KBS
+    monkeypatch.setenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS", "2")
+    cfg_bounded = DocIntelligenceConfig.from_env()
+    assert cfg_bounded.vector_cache_max_kbs == 2
+
+    monkeypatch.setenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS", "none")
+    cfg_unbounded = DocIntelligenceConfig.from_env()
+    assert cfg_unbounded.vector_cache_max_kbs is None
+
+    monkeypatch.setenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS", "-5")
+    with pytest.raises(ConfigurationError):
+        DocIntelligenceConfig.from_env()
+    monkeypatch.delenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS", raising=False)
+
+    fake_openai = FakeAsyncOpenAI()
+    config = DocIntelligenceConfig(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'lru_mem.db'}",
+        storage_dir=str(tmp_path / "uploads"),
+        openai_api_key="test-key",
+        default_chunk_size=60,
+        default_chunk_overlap=10,
+        default_min_chunk_size=10,
+        embedding_batch_size=2,
+        vector_cache_max_kbs=2,
+    )
+
+    async with AsyncDocIntelligence(config, openai_client=fake_openai) as client:
+        kb1 = await client.create_knowledge_base("KB Alpha")
+        kb2 = await client.create_knowledge_base("KB Beta")
+        kb3 = await client.create_knowledge_base("KB Gamma")
+
+        # Multi-batch upload (> embedding_batch_size=2 chunks)
+        long_text = "\n\n".join(
+            f"Paragraph {i} describes isolated memory batching for vector stores."
+            for i in range(6)
+        )
+        doc1 = await client.upload_text(kb1.id, long_text, title="alpha.txt")
+        assert doc1.chunk_count >= 3
+        await client.upload_text(kb2.id, "Beta policy notes.", title="beta.txt")
+        await client.upload_text(kb3.id, "Gamma architecture notes.", title="gamma.txt")
+
+        # Search loads KB caches lazily and enforces LRU max_cached_kbs=2
+        assert len(client.vector_store._kb_caches) == 0
+        await client.search(kb1.id, "memory batching", min_score=0.0)
+        cache1 = client.vector_store._kb_caches[kb1.id]
+        assert cache1._pending == {}
+        assert cache1.matrix is not None
+
+        await client.search(kb2.id, "Beta", min_score=0.0)
+        await client.search(kb3.id, "Gamma", min_score=0.0)
+        assert list(client.vector_store._kb_caches.keys()) == [kb2.id, kb3.id]
+
+        # Reloading evicted KB1 works transparently and evicts KB2
+        res1 = await client.search(kb1.id, "memory batching", min_score=0.0)
+        assert res1.total_found >= 1
+        assert list(client.vector_store._kb_caches.keys()) == [kb3.id, kb1.id]
+
+        # Deleting a document prunes rows directly from compacted matrix
+        await client.delete_document(doc1.id, kb_id=kb1.id)
+        assert client.vector_store._kb_caches[kb1.id].matrix is None
+
+        # Conversation summaries match exact counts & previews without loading full messages
+        c_res = await client.chat(
+            kb2.id, "Summarize beta policy notes in one short line.", min_score=0.0
+        )
+        await client.chat(
+            kb2.id, "Second turn message.", conversation_id=c_res.conversation_id
+        )
+        summaries = await client.list_conversations(kb2.id)
+        assert len(summaries) == 1
+        assert summaries[0].message_count == 4
+        assert summaries[0].preview.startswith("Summarize beta policy")
+
+
+@pytest.mark.asyncio
+async def test_schedule_document_upload_avoids_retaining_bytes_on_disk_storage(
+    tmp_path: Path,
+):
+    fake_openai = FakeAsyncOpenAI()
+    disk_cfg = DocIntelligenceConfig(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'disk_bg.db'}",
+        storage_dir=str(tmp_path / "disk_uploads"),
+        openai_api_key="test-key",
+    )
+    async with AsyncDocIntelligence(disk_cfg, openai_client=fake_openai) as client:
+        kb = await client.create_knowledge_base("Disk BG KB")
+        info, buffered, should_proc = await client.schedule_document_upload(
+            kb.id, b"Disk-backed background ingestion content.", filename="bg.txt"
+        )
+        assert should_proc is True
+        assert buffered is None
+        done_info = await client.process_pending_document(kb.id, info.id, buffered)
+        assert done_info.status == "ready"
+        assert done_info.chunk_count >= 1
+
+    mem_cfg = DocIntelligenceConfig(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'mem_bg.db'}",
+        storage_dir=None,
+        openai_api_key="test-key",
+    )
+    async with AsyncDocIntelligence(mem_cfg, openai_client=fake_openai) as client:
+        kb = await client.create_knowledge_base("Mem BG KB")
+        info, buffered, should_proc = await client.schedule_document_upload(
+            kb.id, b"Memory-only background ingestion content.", filename="mem.txt"
+        )
+        assert should_proc is True
+        assert isinstance(buffered, bytes)
+        done_info = await client.process_pending_document(kb.id, info.id, buffered)
+        assert done_info.status == "ready"
+        assert done_info.chunk_count >= 1

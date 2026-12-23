@@ -106,30 +106,43 @@ class IngestionPipeline:
         )
         return doc, False
 
+    def _extract_document_text(
+        self, doc: Document, data: Optional[bytes]
+    ) -> str:
+        """Extract text from provided bytes or stored file path without retaining raw bytes."""
+        if data is not None:
+            return self.extractor.extract_bytes(data, doc.filename)
+        if not doc.file_path or doc.file_path.startswith("memory://"):
+            raise ValidationError(
+                f"No buffered or stored file bytes available for '{doc.filename}'"
+            )
+        return self.extractor.extract_file(Path(doc.file_path))
+
     async def process_document_bytes(
         self,
         session: AsyncSession,
         *,
         kb: KnowledgeBase,
         doc: Document,
-        data: bytes,
+        data: Optional[bytes] = None,
         chunking_strategy: Optional[str] = None,
         extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> int:
-        """Run extraction, chunking, chunk storage, and batch embedding for an existing Document."""
+        """Run extraction, chunking, chunk storage, and streamed batch embedding for an existing Document."""
         doc.status = "processing"
         doc.error_message = None
         await session.flush()
         logger.info(
-            "Ingesting document '%s' (doc=%s, kb=%s, size=%d bytes)",
+            "Ingesting document '%s' (doc=%s, kb=%s, size=%s bytes)",
             doc.filename,
             doc.id,
             kb.id,
-            len(data),
+            len(data) if data is not None else doc.file_size,
         )
 
         try:
-            text = self.extractor.extract_bytes(data, doc.filename)
+            text = self._extract_document_text(doc, data)
+            data = None
             file_ext = Path(doc.filename).suffix.lower().lstrip(".") or "txt"
             base_meta: Dict[str, Any] = {
                 "source_file": doc.filename,
@@ -155,6 +168,7 @@ class IngestionPipeline:
             chunks_data = await chunker.chunk_document(
                 text, metadata=base_meta, strategy=chunking_strategy
             )
+            del text
             if not chunks_data:
                 raise ValidationError(f"No chunks produced for '{doc.filename}'")
 
@@ -164,17 +178,20 @@ class IngestionPipeline:
                 knowledge_base_id=kb.id,
                 chunks_data=chunks_data,
             )
+            del chunks_data
 
-            texts = [c.text for c in chunk_rows]
-            vectors = await self.embedding_service.generate_embeddings_batch(
-                texts, model=kb.embedding_model, provider=kb.embedding_provider
-            )
-
-            items = [
-                (chunk_row.id, doc.id, vector, kb.embedding_model)
-                for chunk_row, vector in zip(chunk_rows, vectors)
-            ]
-            await self.vector_store.add_embeddings(session, kb.id, items)
+            batch_size = max(1, self.embedding_service.batch_size)
+            for start in range(0, len(chunk_rows), batch_size):
+                batch_rows = chunk_rows[start : start + batch_size]
+                batch_texts = [c.text for c in batch_rows]
+                batch_vectors = await self.embedding_service.generate_embeddings_batch(
+                    batch_texts, model=kb.embedding_model, provider=kb.embedding_provider
+                )
+                items = [
+                    (chunk_row.id, doc.id, vector, kb.embedding_model)
+                    for chunk_row, vector in zip(batch_rows, batch_vectors)
+                ]
+                await self.vector_store.add_embeddings(session, kb.id, items)
 
             doc.status = "ready"
             doc.error_message = None

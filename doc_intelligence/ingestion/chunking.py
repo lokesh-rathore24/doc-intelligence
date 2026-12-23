@@ -60,17 +60,18 @@ class Chunker:
         self._api_key = api_key
         self._base_url = base_url
 
-    def _resolve_provider_and_model(self) -> Tuple[BaseModelProvider, str]:
+    def _resolve_provider_and_model(self) -> Tuple[BaseModelProvider, str, bool]:
         if self._provider_registry is not None:
             pname, mname = self._provider_registry.resolve_llm(
                 provider=self.llm_provider, model=self.llm_model
             )
-            return self._provider_registry.get(pname), mname
+            return self._provider_registry.get(pname), mname, False
 
         if self.llm_provider == "gemini":
             return (
                 GeminiProvider(api_key=self._api_key),
                 self.llm_model,
+                True,
             )
         return (
             OpenAIProvider(
@@ -79,6 +80,7 @@ class Chunker:
                 client=self._client,
             ),
             self.llm_model,
+            True,
         )
 
     @staticmethod
@@ -213,9 +215,19 @@ class Chunker:
             raise ValueError("LLM returned no valid non-empty chunks")
         return valid
 
-    async def _chunk_window_with_llm(self, window_text: str, max_retries: int = 3) -> List[str]:
+    async def _chunk_window_with_llm(
+        self,
+        window_text: str,
+        *,
+        provider: Optional[BaseModelProvider] = None,
+        model_name: Optional[str] = None,
+        max_retries: int = 3,
+    ) -> List[str]:
         """Chunk a single text window with the configured LLM provider, falling back to recursive on failure."""
-        provider, model_name = self._resolve_provider_and_model()
+        owns_provider = False
+        if provider is None or model_name is None:
+            provider, model_name, owns_provider = self._resolve_provider_and_model()
+
         prompt = CHUNKING_PROMPT.format(
             chunk_size=self.chunk_size,
             min_chunk_size=self.min_chunk_size,
@@ -233,22 +245,26 @@ class Chunker:
             {"role": "user", "content": prompt},
         ]
 
-        for attempt in range(max_retries):
-            try:
-                content, _usage = await provider.chat_complete(
-                    model=model_name,
-                    messages=messages,
-                    temperature=0.3,
-                    json_mode=True,
-                )
-                return self._parse_llm_json(content.strip())
-            except Exception as exc:
-                logger.warning(
-                    "LLM chunking attempt %d/%d failed: %s",
-                    attempt + 1,
-                    max_retries,
-                    exc,
-                )
+        try:
+            for attempt in range(max_retries):
+                try:
+                    content, _usage = await provider.chat_complete(
+                        model=model_name,
+                        messages=messages,
+                        temperature=0.3,
+                        json_mode=True,
+                    )
+                    return self._parse_llm_json(content.strip())
+                except Exception as exc:
+                    logger.warning(
+                        "LLM chunking attempt %d/%d failed: %s",
+                        attempt + 1,
+                        max_retries,
+                        exc,
+                    )
+        finally:
+            if owns_provider:
+                await provider.close()
 
         logger.info("Falling back to recursive chunking for window")
         return self.chunk_recursive(window_text)
@@ -263,9 +279,18 @@ class Chunker:
             max_size=max(_MAX_LLM_WINDOW_CHARS, self.chunk_size * 2),
             overlap=self.chunk_overlap,
         )
+        provider, model_name, owns_provider = self._resolve_provider_and_model()
         all_chunks: List[str] = []
-        for window in windows:
-            all_chunks.extend(await self._chunk_window_with_llm(window))
+        try:
+            for window in windows:
+                all_chunks.extend(
+                    await self._chunk_window_with_llm(
+                        window, provider=provider, model_name=model_name
+                    )
+                )
+        finally:
+            if owns_provider:
+                await provider.close()
         return all_chunks
 
     async def chunk_document(
@@ -282,9 +307,9 @@ class Chunker:
         if chosen_strategy not in ("recursive", "llm"):
             raise ValidationError("strategy must be 'recursive' or 'llm'")
 
-        is_md = self.is_markdown(text) or bool(
+        is_md = bool(
             metadata and metadata.get("file_type") in ("md", "markdown")
-        )
+        ) or self.is_markdown(text)
 
         if chosen_strategy == "llm":
             chunks = await self.chunk_llm(text)

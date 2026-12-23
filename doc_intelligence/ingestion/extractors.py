@@ -103,6 +103,12 @@ def _extract_pdf_bytes(data: bytes, filename: str) -> str:
                         filename,
                         exc,
                     )
+                finally:
+                    # Release per-page layout/character caches promptly on large PDFs
+                    if hasattr(page, "flush_cache"):
+                        page.flush_cache()
+                    if hasattr(page, "close"):
+                        page.close()
         if parts:
             return "\n\n".join(parts)
     except Exception as exc:

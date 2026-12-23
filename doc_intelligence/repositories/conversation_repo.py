@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.db.models import Conversation, Message
@@ -156,6 +156,63 @@ class ConversationRepository:
             .order_by(Message.created_at)
         )
         return list((await session.execute(stmt)).scalars().all())
+
+    async def get_summary_stats(
+        self,
+        session: AsyncSession,
+        conversation_ids: Sequence[str],
+        *,
+        preview_length: int = 100,
+    ) -> Dict[str, Tuple[int, str]]:
+        """Return `{conversation_id: (message_count, first_message_preview)}` without loading full messages."""
+        if not conversation_ids:
+            return {}
+
+        count_stmt = (
+            select(Message.conversation_id, func.count(Message.id))
+            .filter(Message.conversation_id.in_(conversation_ids))
+            .group_by(Message.conversation_id)
+        )
+        counts = {
+            conv_id: int(cnt)
+            for conv_id, cnt in (await session.execute(count_stmt)).all()
+        }
+
+        first_ts_subq = (
+            select(
+                Message.conversation_id.label("conv_id"),
+                func.min(Message.created_at).label("first_ts"),
+            )
+            .filter(Message.conversation_id.in_(conversation_ids))
+            .group_by(Message.conversation_id)
+            .subquery()
+        )
+        first_stmt = (
+            select(
+                Message.conversation_id,
+                func.substr(Message.content, 1, preview_length + 1),
+            )
+            .join(
+                first_ts_subq,
+                (Message.conversation_id == first_ts_subq.c.conv_id)
+                & (Message.created_at == first_ts_subq.c.first_ts),
+            )
+            .order_by(Message.created_at.asc())
+        )
+        previews: Dict[str, str] = {}
+        for conv_id, snippet in (await session.execute(first_stmt)).all():
+            if conv_id in previews or snippet is None:
+                continue
+            previews[conv_id] = (
+                f"{snippet[:preview_length]}..."
+                if len(snippet) > preview_length
+                else snippet
+            )
+
+        return {
+            cid: (counts.get(cid, 0), previews.get(cid, "No messages"))
+            for cid in conversation_ids
+        }
 
     async def delete(
         self,

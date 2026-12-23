@@ -100,6 +100,14 @@ class DocIntelligenceConfig(BaseModel):
     default_max_retries: int = Field(default=3, ge=1)
     conversation_history_limit: int = Field(default=10, ge=0)
     embedding_batch_size: int = Field(default=100, gt=0)
+    vector_cache_max_kbs: Optional[int] = Field(
+        default=64,
+        ge=1,
+        description=(
+            "Maximum number of Knowledge Base vector matrices retained in the "
+            "in-memory LRU cache (set None to disable eviction)."
+        ),
+    )
     text_preview_length: int = Field(default=200, gt=0)
     message_preview_length: int = Field(default=100, gt=0)
     log_level: str = Field(default="INFO", description="Default log level (DEBUG, INFO, WARNING, ERROR).")
@@ -176,6 +184,25 @@ class DocIntelligenceConfig(BaseModel):
             "log_format": os.getenv("LOG_FORMAT", "text").lower(),
         }
         cleaned = {k: v for k, v in env_values.items() if v is not None}
+
+        raw_cache_max = os.getenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS")
+        if raw_cache_max is not None:
+            stripped = raw_cache_max.strip().lower()
+            if stripped in ("none", "null", "unlimited", "0", ""):
+                cleaned["vector_cache_max_kbs"] = None
+            else:
+                try:
+                    parsed_max = int(stripped)
+                except ValueError as exc:
+                    raise ConfigurationError(
+                        "DOC_INTEL_VECTOR_CACHE_MAX_KBS must be a positive integer or 'none'"
+                    ) from exc
+                if parsed_max < 1:
+                    raise ConfigurationError(
+                        "DOC_INTEL_VECTOR_CACHE_MAX_KBS must be >= 1 or 'none'"
+                    )
+                cleaned["vector_cache_max_kbs"] = parsed_max
+
         cleaned.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**cleaned)
 

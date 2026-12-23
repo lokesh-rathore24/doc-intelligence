@@ -6,17 +6,19 @@ import json
 import logging
 import pickle
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from doc_intelligence.db.models import Chunk, Embedding
+from doc_intelligence.db.models import Chunk, Document, Embedding
 
 logger = logging.getLogger(__name__)
+
+_COMPACT_THRESHOLD = 512
 
 
 class BaseVectorStore(ABC):
@@ -90,39 +92,132 @@ def _normalize_vector(vec: np.ndarray) -> Tuple[np.ndarray, bool]:
     norm = float(np.linalg.norm(arr))
     if norm == 0.0:
         return arr, False
-    return (arr / norm).astype(np.float32), True
+    return (arr / norm).astype(np.float32, copy=False), True
 
 
 @dataclass
 class _KBVectorCache:
-    """In-memory vector cache for a single knowledge base."""
+    """Memory-compact vector matrix cache for a single knowledge base."""
 
-    entries: Dict[str, Tuple[str, np.ndarray, bool]] = field(default_factory=dict)
     chunk_ids: List[str] = field(default_factory=list)
     document_ids: List[str] = field(default_factory=list)
+    index_by_chunk_id: Dict[str, int] = field(default_factory=dict)
     matrix: Optional[np.ndarray] = None
     valid_mask: Optional[np.ndarray] = None
-    dirty: bool = True
+    _pending: Dict[str, Tuple[str, np.ndarray, bool]] = field(default_factory=dict)
 
-    def rebuild_matrix(self) -> None:
-        if not self.dirty:
+    def __len__(self) -> int:
+        return len(self.chunk_ids) + len(self._pending)
+
+    def add_or_update(
+        self, chunk_id: str, document_id: str, unit_vec: np.ndarray, is_valid: bool
+    ) -> None:
+        existing_idx = self.index_by_chunk_id.get(chunk_id)
+        if (
+            existing_idx is not None
+            and self.matrix is not None
+            and self.valid_mask is not None
+            and unit_vec.shape[0] == self.matrix.shape[1]
+        ):
+            self.matrix[existing_idx] = unit_vec
+            self.valid_mask[existing_idx] = is_valid
+            self.document_ids[existing_idx] = document_id
             return
-        if not self.entries:
+
+        if existing_idx is not None:
+            self._remove_chunk_ids({chunk_id})
+
+        self._pending[chunk_id] = (document_id, unit_vec, is_valid)
+        if len(self._pending) >= _COMPACT_THRESHOLD:
+            self.rebuild_matrix()
+
+    def _slice_keep_indices(self, keep_indices: List[int]) -> None:
+        if not keep_indices:
             self.chunk_ids = []
             self.document_ids = []
+            self.index_by_chunk_id = {}
             self.matrix = None
             self.valid_mask = None
-            self.dirty = False
             return
 
-        self.chunk_ids = list(self.entries.keys())
-        self.document_ids = [self.entries[cid][0] for cid in self.chunk_ids]
-        vectors = [self.entries[cid][1] for cid in self.chunk_ids]
-        self.valid_mask = np.array(
-            [self.entries[cid][2] for cid in self.chunk_ids], dtype=bool
-        )
-        self.matrix = np.vstack(vectors).astype(np.float32)
-        self.dirty = False
+        idx_arr = np.asarray(keep_indices, dtype=np.intp)
+        if self.matrix is not None:
+            self.matrix = np.ascontiguousarray(self.matrix[idx_arr])
+        if self.valid_mask is not None:
+            self.valid_mask = np.ascontiguousarray(self.valid_mask[idx_arr])
+        self.chunk_ids = [self.chunk_ids[i] for i in keep_indices]
+        self.document_ids = [self.document_ids[i] for i in keep_indices]
+        self.index_by_chunk_id = {cid: i for i, cid in enumerate(self.chunk_ids)}
+
+    def _remove_chunk_ids(self, target_ids: Set[str]) -> int:
+        removed = 0
+        for cid in target_ids:
+            if self._pending.pop(cid, None) is not None:
+                removed += 1
+        if self.matrix is None or not self.chunk_ids:
+            return removed
+
+        keep_indices = [
+            i for i, cid in enumerate(self.chunk_ids) if cid not in target_ids
+        ]
+        if len(keep_indices) < len(self.chunk_ids):
+            removed += len(self.chunk_ids) - len(keep_indices)
+            self._slice_keep_indices(keep_indices)
+        return removed
+
+    def remove_document(self, document_id: str) -> int:
+        removed = 0
+        pending_del = [
+            cid for cid, (did, _, _) in self._pending.items() if did == document_id
+        ]
+        for cid in pending_del:
+            self._pending.pop(cid, None)
+            removed += 1
+
+        if self.matrix is None or not self.document_ids:
+            return removed
+
+        keep_indices = [
+            i for i, did in enumerate(self.document_ids) if did != document_id
+        ]
+        if len(keep_indices) < len(self.document_ids):
+            removed += len(self.document_ids) - len(keep_indices)
+            self._slice_keep_indices(keep_indices)
+        return removed
+
+    def rebuild_matrix(self) -> None:
+        if not self._pending:
+            return
+
+        new_cids = list(self._pending.keys())
+        new_dids = [self._pending[cid][0] for cid in new_cids]
+        new_vecs = [self._pending[cid][1] for cid in new_cids]
+        new_valid = np.array([self._pending[cid][2] for cid in new_cids], dtype=bool)
+        new_matrix = np.vstack(new_vecs).astype(np.float32, copy=False)
+
+        if self.matrix is None or not self.chunk_ids:
+            self.chunk_ids = new_cids
+            self.document_ids = new_dids
+            self.matrix = new_matrix
+            self.valid_mask = new_valid
+            self.index_by_chunk_id = {cid: i for i, cid in enumerate(self.chunk_ids)}
+        else:
+            offset = len(self.chunk_ids)
+            self.chunk_ids.extend(new_cids)
+            self.document_ids.extend(new_dids)
+            self.matrix = np.vstack((self.matrix, new_matrix)).astype(
+                np.float32, copy=False
+            )
+            self.valid_mask = (
+                np.concatenate((self.valid_mask, new_valid))
+                if self.valid_mask is not None
+                else new_valid
+            )
+            for idx, cid in enumerate(new_cids):
+                self.index_by_chunk_id[cid] = offset + idx
+
+        # Drop per-entry tuples and 1D vectors once stacked into contiguous matrix
+        self._pending.clear()
 
 
 def _matches_filter_value(actual: Any, expected: Any) -> bool:
@@ -132,10 +227,11 @@ def _matches_filter_value(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
-def _chunk_matches_filters(chunk: Chunk, filters: Dict[str, Any]) -> bool:
+def _chunk_matches_filters(
+    chunk: Chunk, doc_filename: Optional[str], filters: Dict[str, Any]
+) -> bool:
     """Check whether a Chunk ORM object satisfies metadata and document filters."""
     meta = chunk.meta_data or {}
-    doc_filename = chunk.document.filename if chunk.document else None
 
     for key, expected in filters.items():
         if expected is None:
@@ -156,10 +252,13 @@ def _chunk_matches_filters(chunk: Chunk, filters: Dict[str, Any]) -> bool:
 
 
 class VectorStore(BaseVectorStore):
-    """Default SQLAlchemy + NumPy KB-isolated vector store."""
+    """Default SQLAlchemy + NumPy KB-isolated vector store with bounded LRU caching."""
 
-    def __init__(self) -> None:
-        self._kb_caches: Dict[str, _KBVectorCache] = {}
+    def __init__(self, *, max_cached_kbs: Optional[int] = 64) -> None:
+        if max_cached_kbs is not None and max_cached_kbs < 1:
+            raise ValueError("max_cached_kbs must be >= 1 or None")
+        self.max_cached_kbs = max_cached_kbs
+        self._kb_caches: OrderedDict[str, _KBVectorCache] = OrderedDict()
 
     @staticmethod
     def _cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
@@ -176,36 +275,44 @@ class VectorStore(BaseVectorStore):
     async def _load_kb_cache(
         self, session: AsyncSession, knowledge_base_id: str
     ) -> _KBVectorCache:
-        """Load all embeddings for a knowledge base into memory if not cached."""
+        """Stream embeddings for a KB into a compact contiguous matrix cache."""
         cached = self._kb_caches.get(knowledge_base_id)
         if cached is not None:
+            self._kb_caches.move_to_end(knowledge_base_id)
             return cached
 
         stmt = (
             select(Embedding.chunk_id, Chunk.document_id, Embedding.embedding_vector)
             .join(Chunk, Embedding.chunk_id == Chunk.id)
             .filter(Chunk.knowledge_base_id == knowledge_base_id)
+            .execution_options(yield_per=1000)
         )
-        rows = (await session.execute(stmt)).all()
+        result_stream = await session.stream(stmt)
 
         kb_cache = _KBVectorCache()
-        for chunk_id, document_id, raw_vector in rows:
+        async for chunk_id, document_id, raw_vector in result_stream:
             try:
                 vec = _deserialize_vector(raw_vector)
                 if vec is None or vec.size == 0:
                     continue
                 unit_vec, is_valid = _normalize_vector(vec)
-                kb_cache.entries[chunk_id] = (document_id, unit_vec, is_valid)
+                kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
             except Exception as exc:
                 logger.warning(
                     "Failed to deserialize embedding for chunk %s: %s", chunk_id, exc
                 )
-        kb_cache.dirty = True
         kb_cache.rebuild_matrix()
+
         self._kb_caches[knowledge_base_id] = kb_cache
+        self._kb_caches.move_to_end(knowledge_base_id)
+        if self.max_cached_kbs is not None:
+            while len(self._kb_caches) > self.max_cached_kbs:
+                evicted_kb, _ = self._kb_caches.popitem(last=False)
+                logger.debug("Evicted LRU vector cache for kb=%s", evicted_kb)
+
         logger.info(
             "Loaded %d embedding(s) into vector cache for kb=%s",
-            len(kb_cache.entries),
+            len(kb_cache),
             knowledge_base_id,
         )
         return kb_cache
@@ -217,7 +324,7 @@ class VectorStore(BaseVectorStore):
         items: Sequence[Tuple[str, str, List[float], str]],
     ) -> None:
         """
-        Persist embeddings in bulk and update the in-memory KB cache.
+        Persist embeddings in bulk and update the in-memory KB cache if loaded.
 
         Each item is (chunk_id, document_id, embedding_vector, model_name).
         """
@@ -230,6 +337,8 @@ class VectorStore(BaseVectorStore):
         existing_map = {row.chunk_id: row for row in existing_rows}
 
         kb_cache = self._kb_caches.get(knowledge_base_id)
+        if kb_cache is not None:
+            self._kb_caches.move_to_end(knowledge_base_id)
 
         for chunk_id, document_id, vector_list, model_name in items:
             arr = np.asarray(vector_list, dtype=np.float32)
@@ -250,8 +359,7 @@ class VectorStore(BaseVectorStore):
 
             if kb_cache is not None:
                 unit_vec, is_valid = _normalize_vector(arr)
-                kb_cache.entries[chunk_id] = (document_id, unit_vec, is_valid)
-                kb_cache.dirty = True
+                kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
 
         await session.flush()
         logger.debug(
@@ -263,16 +371,11 @@ class VectorStore(BaseVectorStore):
         kb_cache = self._kb_caches.get(knowledge_base_id)
         if kb_cache is None:
             return
-        to_delete = [
-            cid for cid, (doc_id, _, _) in kb_cache.entries.items() if doc_id == document_id
-        ]
-        if to_delete:
-            for cid in to_delete:
-                kb_cache.entries.pop(cid, None)
-            kb_cache.dirty = True
+        removed = kb_cache.remove_document(document_id)
+        if removed:
             logger.debug(
                 "Evicted %d vector(s) for doc=%s from cache kb=%s",
-                len(to_delete),
+                removed,
                 document_id,
                 knowledge_base_id,
             )
@@ -358,18 +461,19 @@ class VectorStore(BaseVectorStore):
             batch_chunk_ids = [cid for cid, _ in batch_pairs]
 
             stmt = (
-                select(Chunk)
-                .options(selectinload(Chunk.document))
+                select(Chunk, Document.filename)
+                .outerjoin(Document, Chunk.document_id == Document.id)
                 .filter(Chunk.id.in_(batch_chunk_ids))
             )
-            chunks = (await session.execute(stmt)).scalars().all()
-            chunk_map = {chunk.id: chunk for chunk in chunks}
+            rows = (await session.execute(stmt)).all()
+            chunk_map = {chunk.id: (chunk, filename) for chunk, filename in rows}
 
             for cid, score in batch_pairs:
-                chunk = chunk_map.get(cid)
-                if chunk is None:
+                entry = chunk_map.get(cid)
+                if entry is None:
                     continue
-                if filters and not _chunk_matches_filters(chunk, filters):
+                chunk, doc_filename = entry
+                if filters and not _chunk_matches_filters(chunk, doc_filename, filters):
                     continue
 
                 doc_id = chunk.document_id
@@ -386,9 +490,7 @@ class VectorStore(BaseVectorStore):
                         "chunk_index": chunk.chunk_index,
                         "document_id": doc_id,
                         "knowledge_base_id": chunk.knowledge_base_id,
-                        "document_filename": (
-                            chunk.document.filename if chunk.document else None
-                        ),
+                        "document_filename": doc_filename,
                         "similarity_score": score,
                         "metadata": chunk.meta_data or {},
                     }

@@ -67,6 +67,7 @@ DATABASE_URL=sqlite+aiosqlite:///./data/rag_pipeline.db
 # DOC_INTEL_AUTO_CREATE_TABLES=true       # Set false when managing migrations externally
 # DOC_INTEL_ENGINE_OPTIONS={"pool_size": 10}
 DOC_INTEL_STORAGE_DIR=./data/uploads
+DOC_INTEL_VECTOR_CACHE_MAX_KBS=64         # Max KBs cached in RAM ("none" for unlimited)
 
 # Logging
 LOG_LEVEL=INFO                            # DEBUG, INFO, WARNING, ERROR

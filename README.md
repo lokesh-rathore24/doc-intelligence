@@ -250,6 +250,7 @@ config = DocIntelligenceConfig(
     default_temperature=0.7,
     conversation_history_limit=10,
     embedding_batch_size=100,
+    vector_cache_max_kbs=64,            # LRU-bounded KB cache (set None for unlimited)
     sql_echo=False,
     log_level="INFO",                   # DEBUG, INFO, WARNING, ERROR
     log_format="text",                  # "text" or "json"
@@ -264,6 +265,7 @@ Supported environment variables when using `DocIntelligenceConfig.from_env()`:
 - `DATABASE_URL` (default: `sqlite+aiosqlite:///./rag_pipeline.db`)
 - `DOC_INTEL_DB_SCHEMA`, `DOC_INTEL_AUTO_CREATE_TABLES`, `DOC_INTEL_ENGINE_OPTIONS` (JSON object)
 - `DOC_INTEL_STORAGE_DIR` (default: `./data/uploads`)
+- `DOC_INTEL_VECTOR_CACHE_MAX_KBS` (default: `64`, or `none` to disable LRU eviction)
 - `DEFAULT_EMBEDDING_PROVIDER`, `DEFAULT_LLM_PROVIDER`, `DEFAULT_EMBEDDING_MODEL`, `DEFAULT_LLM_MODEL`, `DEFAULT_CHUNKING_STRATEGY`
 - `LOG_LEVEL` (default: `INFO`), `LOG_FORMAT` (`text` or `json`, default: `text`)
 

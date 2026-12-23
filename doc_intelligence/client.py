@@ -151,7 +151,9 @@ class AsyncDocIntelligence:
         self.agent_repo = AgentRepository()
         self.doc_repo = DocumentRepository()
         self.conv_repo = ConversationRepository()
-        self.vector_store: BaseVectorStore = vector_store or VectorStore()
+        self.vector_store: BaseVectorStore = vector_store or VectorStore(
+            max_cached_kbs=self.config.vector_cache_max_kbs
+        )
         self.extractor = DocumentExtractor()
         self.file_storage = LocalFileStorage(self.config.storage_dir)
 
@@ -671,6 +673,12 @@ class AsyncDocIntelligence:
                 return _doc_to_schema(doc, chunk_count=chunk_count, deduplicated=True)
 
             doc_id = doc.id
+            stored_on_disk = self.file_storage.enabled and not doc.file_path.startswith(
+                "memory://"
+            )
+
+        process_data: Optional[bytes] = None if stored_on_disk else data
+        del data
 
         # Run processing in a dedicated session so failure status persists cleanly
         try:
@@ -681,7 +689,7 @@ class AsyncDocIntelligence:
                     session,
                     kb=kb,
                     doc=doc,
-                    data=data,
+                    data=process_data,
                     chunking_strategy=chunking_strategy,
                     extra_metadata=metadata,
                 )
@@ -727,13 +735,16 @@ class AsyncDocIntelligence:
             )
             chunk_count = await self.doc_repo.count_chunks(session, doc.id) if is_dup else 0
             info = _doc_to_schema(doc, chunk_count=chunk_count, deduplicated=is_dup)
-            return info, data, (not is_dup)
+            stored_on_disk = self.file_storage.enabled and not doc.file_path.startswith(
+                "memory://"
+            )
+            return info, (None if stored_on_disk else data), (not is_dup)
 
     async def process_pending_document(
         self,
         kb_id: str,
         doc_id: str,
-        data: bytes,
+        data: Optional[bytes] = None,
         *,
         chunking_strategy: Optional[str] = None,
         extra_metadata: Optional[Dict[str, Any]] = None,
@@ -1042,19 +1053,16 @@ class AsyncDocIntelligence:
     async def _build_conversation_summaries(
         self, session, conversations
     ) -> List[ConversationSummary]:
-        preview_len = self.config.message_preview_length
+        if not conversations:
+            return []
+        stats = await self.conv_repo.get_summary_stats(
+            session,
+            [conv.id for conv in conversations],
+            preview_length=self.config.message_preview_length,
+        )
         summaries: List[ConversationSummary] = []
-
         for conv in conversations:
-            msgs = await self.conv_repo.get_messages(session, conv.id)
-            first_msg = msgs[0] if msgs else None
-            preview = "No messages"
-            if first_msg:
-                preview = (
-                    f"{first_msg.content[:preview_len]}..."
-                    if len(first_msg.content) > preview_len
-                    else first_msg.content
-                )
+            msg_count, preview = stats.get(conv.id, (0, "No messages"))
             summaries.append(
                 ConversationSummary(
                     conversation_id=conv.id,
@@ -1063,7 +1071,7 @@ class AsyncDocIntelligence:
                     title=conv.title,
                     created_at=conv.created_at,
                     updated_at=conv.updated_at,
-                    message_count=len(msgs),
+                    message_count=msg_count,
                     preview=preview,
                 )
             )
