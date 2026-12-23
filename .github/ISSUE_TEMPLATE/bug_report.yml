@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a reproducible bug in doc-intelligence, the FastAPI server, or the Streamlit UI
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue! Please include a minimal snippet or steps so we can reproduce it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Python snippet, cURL request, or steps to reproduce.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Python version, OS, database backend (SQLite/PostgreSQL/MySQL), and provider (OpenAI/Gemini/Ollama).
+      value: |
+        - doc-intelligence version:
+        - Python version:
+        - OS:
+        - Database backend:
+        - Model provider:
+    validations:
+      required: true

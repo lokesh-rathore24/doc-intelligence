@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & API Reference
+    url: https://github.com/lokesh-rathore24/doc-intelligence/tree/main/docs
+    about: Browse architecture diagrams, ERD, setup guide, and REST API reference
+  - name: Security Vulnerability Report
+    url: https://github.com/lokesh-rathore24/doc-intelligence/security/advisories/new
+    about: Report security issues privately instead of opening a public issue
