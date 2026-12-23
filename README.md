@@ -2,11 +2,11 @@
 
 A Python package for creating isolated **knowledge bases**, ingesting multi-format documents, and running grounded semantic search and AI chat over your knowledge.
 
-- **Zero-infra storage**: Embedded SQLite + NumPy KB-partitioned cosine similarity search out of the box (configurable via SQLAlchemy `database_url`).
-- **Sync & Async SDKs**: `DocIntelligence` for scripts/notebooks and `AsyncDocIntelligence` for async services.
+- **Zero-infra or Bring-Your-Own Database**: Embedded SQLite + NumPy KB-partitioned cosine similarity search out of the box, or configure PostgreSQL, MySQL, an existing SQLAlchemy `AsyncEngine` / `async_sessionmaker`, and a custom `BaseVectorStore`.
+- **Sync & Async SDKs**: `DocIntelligence` for scripts/notebooks and `AsyncDocIntelligence` for async apps and streaming.
 - **Multi-Knowledge-Base isolation**: Separate namespaces with per-KB system prompts, models, chunking settings, vector indices, and conversation histories.
 - **Multi-format ingestion**: Built-in extraction for PDF, Markdown, TXT, CSV, JSON, YAML, RST, HTML, and optional DOCX, with SHA-256 content deduplication.
-- **Optional extras**: Bundle-ready FastAPI REST API (`[server]`) and Streamlit UI (`[ui]`).
+- **Optional extras**: Bundle-ready FastAPI REST API (`[server]`), Streamlit UI (`[ui]`), and PostgreSQL/MySQL async drivers (`[postgres]`, `[mysql]`).
 
 Requires **Python >= 3.9** and an OpenAI (or OpenAI-compatible) API key for embeddings, LLM chunking, and chat completions.
 
@@ -169,18 +169,25 @@ from doc_intelligence import DocIntelligence, DocIntelligenceConfig
 
 config = DocIntelligenceConfig(
     database_url="sqlite+aiosqlite:///./data/rag_pipeline.db",
-    database_schema=None,           # Optional schema name (e.g. for PostgreSQL)
-    database_engine_options={},     # Extra create_async_engine kwargs (pool_size, etc.)
-    auto_create_tables=True,        # Set False if managing tables via Alembic
-    storage_dir="./data/uploads",   # Set None to disable persisting raw bytes on disk
-    openai_api_key="...",           # Defaults to OPENAI_API_KEY env var
-    openai_base_url=None,           # Optional OpenAI-compatible endpoint URL
+    database_schema=None,               # Optional schema name (e.g. for PostgreSQL)
+    database_engine_options={},         # Extra create_async_engine kwargs (pool_size, etc.)
+    auto_create_tables=True,            # Set False if managing tables via Alembic
+    storage_dir="./data/uploads",       # Set None to disable persisting raw bytes on disk
+    openai_api_key="...",               # Defaults to OPENAI_API_KEY env var
+    openai_base_url=None,               # Optional OpenAI-compatible endpoint URL
     default_embedding_model="text-embedding-3-small",
     default_llm_model="gpt-3.5-turbo",
     default_chunking_strategy="recursive",  # "recursive" (fast/deterministic) or "llm"
     default_chunk_size=2000,
     default_chunk_overlap=200,
     default_min_chunk_size=200,
+    default_retrieval_limit=10,
+    default_max_per_document=3,
+    default_min_similarity_score=0.3,
+    default_temperature=0.7,
+    conversation_history_limit=10,
+    embedding_batch_size=100,
+    sql_echo=False,
 )
 
 di = DocIntelligence(config)
@@ -193,6 +200,8 @@ Supported environment variables when using `DocIntelligenceConfig.from_env()`:
 - `DOC_INTEL_STORAGE_DIR` (default: `./data/uploads`)
 - `DEFAULT_EMBEDDING_MODEL`, `DEFAULT_LLM_MODEL`, `DEFAULT_CHUNKING_STRATEGY`
 
+You can also inject a custom `openai_client` (such as an `AsyncOpenAI` subclass or test double) via `AsyncDocIntelligence(config, openai_client=...)` or `DocIntelligence(config, openai_client=...)`.
+
 ---
 
 ## Bring Your Own Database & Vector Store
@@ -201,7 +210,7 @@ Supported environment variables when using `DocIntelligenceConfig.from_env()`:
 
 ### 1. Configure PostgreSQL, MySQL, or Custom SQLite URLs
 
-Standard URLs such as `postgresql://...`, `postgres://...`, `mysql://...`, and `sqlite:///...` are normalized automatically to async drivers (`postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite://`), or you can pass an explicit driver URL (`postgresql+psycopg://...`):
+Standard URLs such as `postgresql://...`, `postgres://...`, `mysql://...`, and `sqlite:///...` are normalized automatically by `normalize_async_database_url(...)` to async drivers (`postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite://`), or you can pass an explicit driver URL (`postgresql+psycopg://...`):
 
 ```python
 from doc_intelligence import AsyncDocIntelligence
@@ -215,11 +224,11 @@ di = AsyncDocIntelligence(
 
 ### 2. Share Your Application's `AsyncEngine` or `async_sessionmaker`
 
-Pass your existing SQLAlchemy engine or session factory directly into `AsyncDocIntelligence` (when provided, `di.close()` leaves your external engine open):
+Pass your existing `Database`, SQLAlchemy `AsyncEngine`, or `async_sessionmaker` directly into `AsyncDocIntelligence` (when an external `engine` or `session_factory` is supplied, `di.close()` leaves your engine open; note that synchronous `DocIntelligence` runs its own background event loop, so pass `database_url` / `database_engine_options` there instead):
 
 ```python
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from doc_intelligence import AsyncDocIntelligence
+from doc_intelligence import AsyncDocIntelligence, Base
 
 engine = create_async_engine("postgresql+asyncpg://user:pass@localhost:5432/app_db")
 session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -231,7 +240,7 @@ di = AsyncDocIntelligence(
 )
 ```
 
-For Alembic migrations, import `Base` from `doc_intelligence` (`target_metadata = Base.metadata`).
+For Alembic migrations, import `Base` from `doc_intelligence` and set `target_metadata = Base.metadata`.
 
 ### 3. Plug In a Custom Vector Database (`BaseVectorStore`)
 
@@ -242,7 +251,10 @@ from doc_intelligence import AsyncDocIntelligence, BaseVectorStore
 
 class MyVectorStore(BaseVectorStore):
     async def add_embeddings(self, session, knowledge_base_id, items): ...
-    async def search(self, session, knowledge_base_id, query_embedding, limit=10, min_score=0.3, filters=None, max_per_document=None): ...
+    async def search(self, session, knowledge_base_id, query_embedding, limit=10, min_score=0.3, filters=None, max_per_document=None):
+        # Return dicts with: chunk_id, text, chunk_index, document_id,
+        # knowledge_base_id, document_filename, similarity_score, metadata
+        ...
     async def delete_document(self, session, knowledge_base_id, document_id): ...
     async def delete_knowledge_base(self, session, knowledge_base_id): ...
 
@@ -272,7 +284,11 @@ This repository also ships an optional FastAPI REST service and Streamlit UI bui
   ```bash
   uvicorn app.main:app --host 0.0.0.0 --port 8000
   ```
-  Interactive API docs are available at `http://localhost:8000/docs`. See [docs/api_docs.md](docs/api_docs.md), [docs/design.md](docs/design.md), and [docs/setup_guide.md](docs/setup_guide.md) for endpoint details and Docker instructions.
+  - Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
+  - Configure the backend database and storage using `DATABASE_URL`, `DOC_INTEL_DB_SCHEMA`, `DOC_INTEL_AUTO_CREATE_TABLES`, `DOC_INTEL_ENGINE_OPTIONS`, and `DOC_INTEL_STORAGE_DIR`.
+  - Set `LOAD_SAMPLE_DATA=true` (optional `SAMPLE_KB_NAME`) to seed `./sample_data` into a knowledge base on startup.
+  - Or run via Docker Compose (`docker compose up --build`), which persists SQLite/uploads under `./data`.
+  - See [docs/api_docs.md](docs/api_docs.md), [docs/design.md](docs/design.md), and [docs/setup_guide.md](docs/setup_guide.md) for endpoint details.
 
 - **Streamlit UI** (`pip install -e ".[ui]"`):
   ```bash
@@ -287,3 +303,5 @@ This repository also ships an optional FastAPI REST service and Streamlit UI bui
 pip install -e ".[all]"
 pytest tests/
 ```
+
+The test suite mocks OpenAI completions/embeddings deterministically and validates cross-dialect SQLAlchemy DDL offline, so tests run without requiring a live `OPENAI_API_KEY` or external database server.
