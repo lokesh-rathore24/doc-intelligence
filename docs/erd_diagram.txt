@@ -1,0 +1,122 @@
+Document Intelligence Entity Relationship Diagram (ERD)
+====================================================
+
+┌──────────────────────────────────────────┐       ┌──────────────────────────────────────────────────┐
+│             knowledge_bases              │       │                     agents                       │
+├──────────────────────────────────────────┤       ├──────────────────────────────────────────────────┤
+│ PK │ id                 │ String(64)     │       │ PK │ id                   │ String(64)               │
+│ UK │ name               │ String(200) ix │       │ UK │ name                 │ String(200) ix           │
+│    │ description        │ Text           │       │    │ description          │ Text                     │
+│    │ system_prompt      │ Text           │       │    │ system_prompt        │ Text (NOT NULL)          │
+│    │ embedding_provider │ String(32)     │       │    │ llm_provider         │ String(32)               │
+│    │ embedding_model    │ String(128)    │       │    │ llm_model            │ String(128)              │
+│    │ llm_provider       │ String(32)     │       │    │ temperature          │ Float (default 0.7)      │
+│    │ llm_model          │ String(128)    │       │    │ max_tokens           │ Integer                  │
+│    │ chunk_size         │ Integer (2000) │       │    │ use_knowledge_base   │ Boolean (default True)   │
+│    │ chunk_overlap      │ Integer (200)  │       │    │ retrieval_limit      │ Integer (default 10)     │
+│    │ min_chunk_size     │ Integer (200)  │       │    │ min_similarity_score │ Float (default 0.3)      │
+│    │ chunking_strategy  │ String(32)     │       │    │ max_per_document     │ Integer (default 3)      │
+│    │ meta_data          │ JSON           │       │    │ default_filters      │ JSON                     │
+│    │ created_at         │ DateTime       │       │    │ meta_data            │ JSON                     │
+│    │ updated_at         │ DateTime       │       │    │ created_at           │ DateTime                 │
+└────┬──────────────────┬─────────┬────────┘       │    │ updated_at           │ DateTime                 │
+     │ 1                │ 1       │ 1              └────┴──────────┬───────────┴──────────────┬───────────┘
+     │                  │         │                                │ 1                        │ 1
+     │                  │         │ has many                       │ has many                 │
+     │                  │         ▼                                ▼                          │
+     │                  │  ┌──────────────────────────────────────────┐                       │
+     │                  │  │          agent_knowledge_bases           │                       │
+     │                  │  ├──────────────────────────────────────────┤                       │
+     │                  │  │ PK,FK │ agent_id          │ String(64)   │ -> agents.id (CASCADE) │
+     │                  │  │ PK,FK │ knowledge_base_id │ String(64) ix│ -> knowledge_bases.id  │
+     │                  │  │       │ created_at        │ DateTime     │    (CASCADE)           │
+     │                  │  └──────────────────────────────────────────┘                       │
+     │                  │                                                                     │
+     │ has many         └──────────────────────────────────────────┐                          │
+     ▼                                                             ▼                          ▼
+┌───────────────────────────────────────────┐       ┌──────────────────────────────────────────────────┐
+│                 documents                 │       │                  conversations                   │
+├───────────────────────────────────────────┤       ├──────────────────────────────────────────────────┤
+│ PK │ id                │ String(64)       │       │ PK │ id                │ String(64)              │
+│ FK │ knowledge_base_id │ String(64) ix    │       │ FK │ knowledge_base_id │ String(64) ix, nullable │
+│    │ filename          │ String(255) ix   │       │    │                   │ -> knowledge_bases.id   │
+│    │ file_path         │ String(1024)     │       │    │                   │    (CASCADE)            │
+│    │ content_type      │ String(128)      │       │ FK │ agent_id          │ String(64) ix, nullable │
+│    │ file_size         │ Integer          │       │    │                   │ -> agents.id (SET NULL) │
+│    │ content_hash      │ String(64) ix    │       │    │ title             │ String(255)             │
+│    │ status            │ String(32)       │       │    │ created_at        │ DateTime                │
+│    │ error_message     │ Text             │       │    │ updated_at        │ DateTime                │
+│    │ uploaded_at       │ DateTime         │       │    │ meta_data         │ JSON                    │
+│    │ meta_data         │ JSON             │       └────┴──────────┬──────────────────────────────────┘
+│                                           │                       │ 1
+│ Indexes:                                  │                       │ has many
+│  - idx_document_kb_hash (kb_id, hash)     │                       ▼
+│  - idx_document_kb_filename (kb_id, file) │       ┌──────────────────────────────────────────────────┐
+└────┬──────────────────────────────────────┘       │                     messages                     │
+     │ 1                                            ├──────────────────────────────────────────────────┤
+     │ has many                                     │ PK │ id              │ String(64)                │
+     ▼                                              │ FK │ conversation_id │ String(64) ix -> conv.id  │
+┌───────────────────────────────────────────┐       │    │                 │ (CASCADE)                 │
+│                  chunks                   │       │    │ role            │ String(32)                │
+├───────────────────────────────────────────┤       │    │ content         │ Text                      │
+│ PK │ id                │ String(64)       │       │    │ created_at      │ DateTime                  │
+│ FK │ document_id       │ String(64) ix    │       │    │ meta_data       │ JSON                      │
+│    │                   │ -> documents.id  │       │                                                  │
+│    │                   │    (CASCADE)     │       │ Indexes:                                         │
+│ FK │ knowledge_base_id │ String(64) ix    │       │  - idx_message_conversation_created              │
+│    │                   │ -> kb.id(CASCADE)│       │    (conversation_id, created_at)                 │
+│    │ text              │ Text             │       └──────────────────────────────────────────────────┘
+│    │ chunk_index       │ Integer          │
+│    │ meta_data         │ JSON             │
+│    │ created_at        │ DateTime         │
+│                                           │
+│ Indexes:                                  │
+│  - idx_chunk_document_index               │
+│    (document_id, chunk_index)             │
+│  - idx_chunk_kb (knowledge_base_id)       │
+└────┬──────────────────────────────────────┘
+     │ 1
+     │ has one
+     ▼
+┌───────────────────────────────────────────┐
+│                embeddings                 │
+├───────────────────────────────────────────┤
+│ PK │ id               │ String(128)       │
+│ FK │ chunk_id         │ String(64) UK, ix │
+│    │                  │ -> chunks.id      │
+│    │                  │    (CASCADE)      │
+│    │ embedding_vector │ LargeBinary       │
+│    │                  │ (16777215)        │
+│    │ model_name       │ String(128)       │
+│    │ created_at       │ DateTime          │
+└───────────────────────────────────────────┘
+
+Relationships & Cascade Rules:
+──────────────────────────────
+
+knowledge_bases (1) ────< (many) documents          ON DELETE CASCADE
+knowledge_bases (1) ────< (many) chunks             ON DELETE CASCADE
+knowledge_bases (1) ────< (many) conversations      ON DELETE CASCADE (nullable FK)
+knowledge_bases (1) ────< (many) agent_knowledge_bases  ON DELETE CASCADE
+agents          (1) ────< (many) agent_knowledge_bases  ON DELETE CASCADE
+agents          (1) ────< (many) conversations      ON DELETE SET NULL (nullable FK)
+documents       (1) ────< (many) chunks             ON DELETE CASCADE
+chunks          (1) ────  (1)    embeddings         ON DELETE CASCADE (chunk_id UNIQUE)
+conversations   (1) ────< (many) messages           ON DELETE CASCADE
+
+Key Design Decisions:
+─────────────────────
+
+1. Cross-Dialect Portability: Length-bounded String columns and LargeBinary(16777215)
+   (BLOB on SQLite, BYTEA on PostgreSQL, MEDIUMBLOB on MySQL) allow identical DDL across
+   SQLite, PostgreSQL, and MySQL/MariaDB, with optional schema translation via `schema_translate_map`.
+2. Strict KB Isolation: `knowledge_base_id` is indexed on `documents`, `chunks`, and `conversations`
+   with CASCADE deletes so removing a KB atomically purges all owned data.
+3. Flexible Agent Scoping: `agent_knowledge_bases` supports 0, 1, or N KBs per Agent; deleting an
+   agent preserves historical conversations by setting `conversations.agent_id = NULL`.
+4. Per-KB Content Deduplication: `idx_document_kb_hash(knowledge_base_id, content_hash)` speeds up
+   SHA-256 deduplication checks for `ready` documents within each KB.
+5. Explicit Foreign-Key Indexes: All FK columns and common lookup patterns have explicit indexes
+   to guarantee fast joins and cascades on PostgreSQL and MySQL (not auto-indexed like MySQL PKs).
+6. JSON Metadata Extensibility: `meta_data` and `default_filters` store custom document attributes,
+   chunk metadata filters, and assistant citation/usage telemetry (`provider`, `model`, `sources`, `usage`).

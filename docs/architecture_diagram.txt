@@ -1,0 +1,110 @@
+Document Intelligence System Architecture
+========================================
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                                  Clients                                    │
+│                                                                             │
+│  ┌──────────────────────┐  ┌──────────────────────┐  ┌───────────────────┐  │
+│  │  Python Applications │  │ Streamlit Studio UI  │  │  HTTP / cURL /    │  │
+│  │  & Scripts           │  │  (streamlit_app.py)  │  │  REST Clients     │  │
+│  └──────────┬───────────┘  └──────────┬───────────┘  └─────────┬─────────┘  │
+└─────────────┼─────────────────────────┼────────────────────────┼────────────┘
+              │ Direct SDK              │ HTTP / SSE             │ HTTP / SSE
+              │                         ▼                        ▼
+              │        ┌───────────────────────────────────────────────────┐
+              │        │          Optional FastAPI Server (app/)           │
+              │        │  - lifespan: shared AsyncDocIntelligence + sample │
+              │        │    data seeding (LOAD_SAMPLE_DATA=true)           │
+              │        │  - /api/v1/knowledge-bases, /documents, /search   │
+              │        │  - /api/v1/chat, /agents, /conversations, /health │
+              │        │  - BackgroundTasks (async_process=true) & SSE     │
+              │        └────────────────────────┬──────────────────────────┘
+              │                                 │
+              ▼                                 ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                   Core Library SDK (doc_intelligence/)                      │
+│                                                                             │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │                    Client & Configuration Layer                       │  │
+│  │  AsyncDocIntelligence  |  DocIntelligence (sync daemon loop facade)   │  │
+│  │  DocIntelligenceConfig |  Logging (NullHandler, text/JSON, redact)    │  │
+│  └──────────┬──────────────────────────┬────────────────────────┬────────┘  │
+│             │                          │                        │           │
+│             ▼                          ▼                        ▼           │
+│  ┌───────────────────────┐  ┌──────────────────────┐  ┌──────────────────┐  │
+│  │   IngestionPipeline   │  │  RAGService &        │  │  Repositories    │  │
+│  │                       │  │  SearchService       │  │                  │  │
+│  │  - DocumentExtractor  │  │                      │  │  - KnowledgeBase │  │
+│  │    (PDF, MD, TXT, CSV,│  │  - KB & Agent chat   │  │  - Agent         │  │
+│  │     JSON, YAML, RST,  │  │  - Multi-KB retrieval│  │  - Document      │  │
+│  │     HTML, DOCX*)      │  │    & score merge     │  │  - Conversation  │  │
+│  │  - Chunker            │  │  - History windowing │  │                  │  │
+│  │    (recursive | llm)  │  │  - SSE streaming     │  │                  │  │
+│  │  - EmbeddingService   │  │  - Citations & usage │  │                  │  │
+│  │  - LocalFileStorage   │  │                      │  │                  │  │
+│  └──────────┬────────────┘  └──────────┬───────────┘  └────────┬─────────┘  │
+│             │                          │                       │            │
+│             ├──────────────────────────┼───────────────────────┘            │
+│             │                          │                                    │
+│             ▼                          ▼                                    │
+│  ┌────────────────────────────────┐  ┌───────────────────────────────────┐  │
+│  │   ProviderRegistry             │  │  Database & Pluggable VectorStore │  │
+│  │   (doc_intelligence/providers) │  │  (doc_intelligence/db)            │  │
+│  │                                │  │                                   │  │
+│  │  BaseModelProvider             │  │  Database (Async SQLAlchemy)      │  │
+│  │  ├─ OpenAIProvider             │  │  - URL driver normalization       │  │
+│  │  │  (AsyncOpenAI, base_url)    │  │  - schema_translate_map & BYO     │  │
+│  │  └─ GeminiProvider             │  │    AsyncEngine / sessionmaker     │  │
+│  │     (httpx v1beta REST)        │  │                                   │  │
+│  │                                │  │  BaseVectorStore                  │  │
+│  │  Model-prefix inference &      │  │  ├─ VectorStore (default NumPy    │  │
+│  │  exponential-backoff retries   │  │  │  KB-partitioned L2 cache)      │  │
+│  │                                │  │  └─ Custom Vector DB (pgvector,   │  │
+│  └──────────┬─────────────────────┘  │     Qdrant, Chroma, etc.)         │  │
+│             │                        └──────────────┬────────────────────┘  │
+└─────────────┼───────────────────────────────────────┼───────────────────────┘
+              │ HTTPS APIs                            │ SQLAlchemy / Disk I/O
+              ▼                                       ▼
+┌───────────────────────────────────┐  ┌──────────────────────────────────────┐
+│      External Model Providers     │  │      Persistence & Storage           │
+│                                   │  │                                      │
+│  ┌─────────────────────────────┐  │  │  SQL Database (SQLite / PostgreSQL / │
+│  │ OpenAI (or compatible API)  │  │  │  MySQL via aiosqlite/asyncpg/aiomysql│
+│  │ - gpt-3.5-turbo / gpt-*     │  │  │  - knowledge_bases, agents,          │
+│  │ - text-embedding-3-small    │  │  │    agent_knowledge_bases, documents, │
+│  └─────────────────────────────┘  │  │    chunks, embeddings,               │
+│  ┌─────────────────────────────┐  │  │    conversations, messages           │
+│  │ Google Gemini (v1beta REST) │  │  ├──────────────────────────────────────┤
+│  │ - gemini-2.5-flash          │  │  │  Local File Storage (optional)       │
+│  │ - gemini-embedding-001      │  │  │  - DOC_INTEL_STORAGE_DIR/<kb_id>/... │
+│  └─────────────────────────────┘  │  │    (or memory:// when disabled)      │
+└───────────────────────────────────┘  └──────────────────────────────────────┘
+
+* Optional `.docx` support requires `doc-intelligence[docx]` (`python-docx`).
+
+Data Flows
+──────────
+
+1. Document Ingestion Flow (`upload_document` / `POST /knowledge-bases/{kb_id}/documents`):
+   a. Validate file extension (`DocumentExtractor.supports`) & compute SHA-256 hash.
+   b. If `deduplicate=true` and hash matches an existing `ready` doc in the KB, return it.
+   c. Save raw bytes via `LocalFileStorage`, create `documents` row (`status="pending"`).
+      (With `async_process=true`, API returns immediately and runs step d-g in `BackgroundTasks`.)
+   d. Mark `status="processing"`; extract text (`pdfplumber`/PyPDF2, text, HTML, DOCX).
+   e. Chunk text via `Chunker` (`recursive` default, or windowed `llm` via `ProviderRegistry`).
+   f. Batch-embed chunks via `EmbeddingService` using the KB's `(embedding_provider, embedding_model)`.
+   g. Store chunks + pickled `float32` vectors via `BaseVectorStore.add_embeddings`; mark `status="ready"`
+      (or `status="failed"` with `error_message` on exception).
+
+2. KB / Agent RAG Chat & Streaming Flow (`chat` / `chat_with_agent` / `*_stream`):
+   a. Resolve target Knowledge Base(s): single KB for KB chat; 0, 1, or N attached KBs
+      (or an optional scoped `knowledge_base_id`) for Agent chat.
+   b. Create or validate `conversations` row and persist the user turn in `messages`.
+   c. If retrieval is enabled and target KBs exist, embed query once per unique
+      `(embedding_provider, embedding_model)`, search each KB via `BaseVectorStore.search()`,
+      apply `min_score`, metadata `filters`, and `max_per_document`, then merge & sort by score.
+   d. Resolve `(llm_provider, llm_model)` by precedence:
+      per-call override -> Agent setting -> single KB setting -> global default.
+   e. Assemble system prompt + windowed history (`conversation_history_limit`) + context chunks.
+   f. Execute `chat_complete()` or `chat_stream()` (SSE `ChatStreamChunk` deltas) and persist
+      the assistant message with `provider`, `model`, `sources`, and token `usage`.
