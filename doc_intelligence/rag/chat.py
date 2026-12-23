@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.config import DocIntelligenceConfig
 from doc_intelligence.db.database import Database
-from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.db.vector_store import BaseVectorStore
 from doc_intelligence.exceptions import ConfigurationError, ValidationError
 from doc_intelligence.ingestion.embeddings import EmbeddingService
 from doc_intelligence.prompts import (
@@ -63,7 +63,7 @@ class RAGService:
         kb_repo: KnowledgeBaseRepository,
         conv_repo: ConversationRepository,
         embedding_service: EmbeddingService,
-        vector_store: VectorStore,
+        vector_store: BaseVectorStore,
         openai_client: Optional[AsyncOpenAI] = None,
     ) -> None:
         self.config = config

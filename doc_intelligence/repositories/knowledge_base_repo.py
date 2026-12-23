@@ -71,10 +71,20 @@ class KnowledgeBaseRepository:
     async def list_with_counts(
         self, session: AsyncSession
     ) -> List[Tuple[KnowledgeBase, int]]:
+        counts_subq = (
+            select(
+                Document.knowledge_base_id.label("kb_id"),
+                func.count(Document.id).label("doc_count"),
+            )
+            .group_by(Document.knowledge_base_id)
+            .subquery()
+        )
         stmt = (
-            select(KnowledgeBase, func.count(Document.id))
-            .outerjoin(Document, Document.knowledge_base_id == KnowledgeBase.id)
-            .group_by(KnowledgeBase.id)
+            select(
+                KnowledgeBase,
+                func.coalesce(counts_subq.c.doc_count, 0),
+            )
+            .outerjoin(counts_subq, counts_subq.c.kb_id == KnowledgeBase.id)
             .order_by(KnowledgeBase.created_at.desc())
         )
         rows = (await session.execute(stmt)).all()

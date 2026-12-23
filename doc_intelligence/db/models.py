@@ -1,17 +1,17 @@
-"""SQLAlchemy ORM models for multi-knowledge-base document intelligence."""
+"""SQLAlchemy ORM models portable across SQLite, PostgreSQL, and MySQL."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 from sqlalchemy import (
-    BLOB,
     JSON,
     Column,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
 )
@@ -25,18 +25,18 @@ class KnowledgeBase(Base):
 
     __tablename__ = "knowledge_bases"
 
-    id = Column(String, primary_key=True)
-    name = Column(String, nullable=False, unique=True, index=True)
+    id = Column(String(64), primary_key=True)
+    name = Column(String(200), nullable=False, unique=True, index=True)
     description = Column(Text, nullable=True)
     system_prompt = Column(Text, nullable=True)
     embedding_model = Column(
-        String, nullable=False, default="text-embedding-3-small"
+        String(128), nullable=False, default="text-embedding-3-small"
     )
-    llm_model = Column(String, nullable=False, default="gpt-3.5-turbo")
+    llm_model = Column(String(128), nullable=False, default="gpt-3.5-turbo")
     chunk_size = Column(Integer, nullable=False, default=2000)
     chunk_overlap = Column(Integer, nullable=False, default=200)
     min_chunk_size = Column(Integer, nullable=False, default=200)
-    chunking_strategy = Column(String, nullable=False, default="recursive")
+    chunking_strategy = Column(String(32), nullable=False, default="recursive")
     meta_data = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
@@ -61,19 +61,19 @@ class Document(Base):
 
     __tablename__ = "documents"
 
-    id = Column(String, primary_key=True)
+    id = Column(String(64), primary_key=True)
     knowledge_base_id = Column(
-        String,
+        String(64),
         ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    filename = Column(String, nullable=False, index=True)
-    file_path = Column(String, nullable=False)
-    content_type = Column(String, nullable=True)
+    filename = Column(String(255), nullable=False, index=True)
+    file_path = Column(String(1024), nullable=False)
+    content_type = Column(String(128), nullable=True)
     file_size = Column(Integer, nullable=True)
-    content_hash = Column(String, nullable=True, index=True)
-    status = Column(String, nullable=False, default="ready")
+    content_hash = Column(String(64), nullable=True, index=True)
+    status = Column(String(32), nullable=False, default="ready")
     error_message = Column(Text, nullable=True)
     uploaded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     meta_data = Column(JSON, nullable=True)
@@ -97,15 +97,15 @@ class Chunk(Base):
 
     __tablename__ = "chunks"
 
-    id = Column(String, primary_key=True)
+    id = Column(String(64), primary_key=True)
     document_id = Column(
-        String,
+        String(64),
         ForeignKey("documents.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
     knowledge_base_id = Column(
-        String,
+        String(64),
         ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -134,16 +134,16 @@ class Embedding(Base):
 
     __tablename__ = "embeddings"
 
-    id = Column(String, primary_key=True)
+    id = Column(String(128), primary_key=True)
     chunk_id = Column(
-        String,
+        String(64),
         ForeignKey("chunks.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
         index=True,
     )
-    embedding_vector = Column(BLOB, nullable=False)
-    model_name = Column(String, nullable=False)
+    embedding_vector = Column(LargeBinary(length=16777215), nullable=False)
+    model_name = Column(String(128), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     chunk = relationship("Chunk", back_populates="embedding")
@@ -157,14 +157,14 @@ class Conversation(Base):
 
     __tablename__ = "conversations"
 
-    id = Column(String, primary_key=True)
+    id = Column(String(64), primary_key=True)
     knowledge_base_id = Column(
-        String,
+        String(64),
         ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    title = Column(String, nullable=True)
+    title = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -188,14 +188,14 @@ class Message(Base):
 
     __tablename__ = "messages"
 
-    id = Column(String, primary_key=True)
+    id = Column(String(64), primary_key=True)
     conversation_id = Column(
-        String,
+        String(64),
         ForeignKey("conversations.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    role = Column(String, nullable=False)
+    role = Column(String(32), nullable=False)
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     meta_data = Column(JSON, nullable=True)

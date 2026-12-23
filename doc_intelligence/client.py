@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any, AsyncIterator, BinaryIO, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
 from openai import AsyncOpenAI
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from doc_intelligence.config import DocIntelligenceConfig
 from doc_intelligence.db.database import Database
 from doc_intelligence.db.models import Document, KnowledgeBase
-from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.db.vector_store import BaseVectorStore, VectorStore
 from doc_intelligence.exceptions import ValidationError
 from doc_intelligence.ingestion.embeddings import EmbeddingService
 from doc_intelligence.ingestion.extractors import DocumentExtractor
@@ -84,6 +85,10 @@ class AsyncDocIntelligence:
         config: Optional[DocIntelligenceConfig] = None,
         *,
         openai_client: Optional[AsyncOpenAI] = None,
+        database: Optional[Database] = None,
+        engine: Optional[AsyncEngine] = None,
+        session_factory: Optional[async_sessionmaker] = None,
+        vector_store: Optional[BaseVectorStore] = None,
         **config_overrides,
     ) -> None:
         if config is None:
@@ -94,13 +99,19 @@ class AsyncDocIntelligence:
             self.config = config
 
         self._openai_client = openai_client
-        self.database = Database(
-            database_url=self.config.database_url, echo=self.config.sql_echo
+        self.database = database or Database(
+            database_url=self.config.database_url,
+            echo=self.config.sql_echo,
+            engine=engine,
+            session_factory=session_factory,
+            engine_options=self.config.database_engine_options,
+            schema=self.config.database_schema,
+            auto_create_tables=self.config.auto_create_tables,
         )
         self.kb_repo = KnowledgeBaseRepository()
         self.doc_repo = DocumentRepository()
         self.conv_repo = ConversationRepository()
-        self.vector_store = VectorStore()
+        self.vector_store: BaseVectorStore = vector_store or VectorStore()
         self.extractor = DocumentExtractor()
         self.file_storage = LocalFileStorage(self.config.storage_dir)
         self.embedding_service = EmbeddingService(
@@ -280,7 +291,7 @@ class AsyncDocIntelligence:
         await self.initialize()
         async with self.database.session() as session:
             await self.kb_repo.delete(session, kb_id)
-        self.vector_store.invalidate_kb(kb_id)
+            await self.vector_store.delete_knowledge_base(session, kb_id)
         self.file_storage.delete_kb_dir(kb_id)
 
     # ------------------------------------------------------------------
@@ -511,7 +522,7 @@ class AsyncDocIntelligence:
             )
             actual_kb_id = doc.knowledge_base_id
             stored_path = doc.file_path
-        self.vector_store.remove_document(actual_kb_id, document_id)
+            await self.vector_store.delete_document(session, actual_kb_id, document_id)
         self.file_storage.delete_file(stored_path)
 
     # ------------------------------------------------------------------
@@ -685,10 +696,20 @@ class DocIntelligence:
         config: Optional[DocIntelligenceConfig] = None,
         *,
         openai_client: Optional[AsyncOpenAI] = None,
+        database: Optional[Database] = None,
+        engine: Optional[AsyncEngine] = None,
+        session_factory: Optional[async_sessionmaker] = None,
+        vector_store: Optional[BaseVectorStore] = None,
         **config_overrides,
     ) -> None:
         self._async_client = AsyncDocIntelligence(
-            config=config, openai_client=openai_client, **config_overrides
+            config=config,
+            openai_client=openai_client,
+            database=database,
+            engine=engine,
+            session_factory=session_factory,
+            vector_store=vector_store,
+            **config_overrides,
         )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(

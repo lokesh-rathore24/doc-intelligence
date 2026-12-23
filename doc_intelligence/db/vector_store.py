@@ -1,10 +1,11 @@
-"""KB-partitioned vector index and cosine similarity search."""
+"""Vector storage interface and KB-partitioned SQLAlchemy+NumPy implementation."""
 
 from __future__ import annotations
 
 import json
 import logging
 import pickle
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -16,6 +17,56 @@ from sqlalchemy.orm import selectinload
 from doc_intelligence.db.models import Chunk, Embedding
 
 logger = logging.getLogger(__name__)
+
+
+class BaseVectorStore(ABC):
+    """Abstract interface allowing users to plug in custom vector databases (e.g. pgvector, Qdrant)."""
+
+    @abstractmethod
+    async def add_embeddings(
+        self,
+        session: AsyncSession,
+        knowledge_base_id: str,
+        items: Sequence[Tuple[str, str, List[float], str]],
+    ) -> None:
+        """Persist embeddings for `(chunk_id, document_id, vector, model_name)` items."""
+
+    @abstractmethod
+    async def search(
+        self,
+        session: AsyncSession,
+        knowledge_base_id: str,
+        query_embedding: np.ndarray,
+        limit: int = 10,
+        min_score: float = 0.3,
+        filters: Optional[Dict[str, Any]] = None,
+        max_per_document: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Search for similar chunks within a knowledge base."""
+
+    async def delete_document(
+        self, session: AsyncSession, knowledge_base_id: str, document_id: str
+    ) -> None:
+        """Remove vectors for a deleted document (override for external vector DBs)."""
+        self.remove_document(knowledge_base_id, document_id)
+
+    async def delete_knowledge_base(
+        self, session: AsyncSession, knowledge_base_id: str
+    ) -> None:
+        """Remove vectors for a deleted knowledge base (override for external vector DBs)."""
+        self.invalidate_kb(knowledge_base_id)
+
+    def remove_document(self, knowledge_base_id: str, document_id: str) -> None:
+        """Optional synchronous cache invalidation hook for a document."""
+        return None
+
+    def invalidate_kb(self, knowledge_base_id: str) -> None:
+        """Optional synchronous cache invalidation hook for a knowledge base."""
+        return None
+
+    def clear_cache(self) -> None:
+        """Optional cache reset hook."""
+        return None
 
 
 def _deserialize_vector(raw_vector: Any) -> Optional[np.ndarray]:
@@ -104,8 +155,8 @@ def _chunk_matches_filters(chunk: Chunk, filters: Dict[str, Any]) -> bool:
     return True
 
 
-class VectorStore:
-    """KB-isolated vector storage and vectorized NumPy cosine similarity search."""
+class VectorStore(BaseVectorStore):
+    """Default SQLAlchemy + NumPy KB-isolated vector store."""
 
     def __init__(self) -> None:
         self._kb_caches: Dict[str, _KBVectorCache] = {}
@@ -256,7 +307,6 @@ class VectorStore:
         if kb_cache.valid_mask is not None:
             scores = np.where(kb_cache.valid_mask, scores, 0.0)
 
-        # Pre-filter in memory if document_id / document_ids filter is supplied
         allowed_doc_ids: Optional[Iterable[str]] = None
         if filters:
             if filters.get("document_id") is not None:
@@ -279,7 +329,6 @@ class VectorStore:
 
         sorted_order = eligible_indices[np.argsort(scores[eligible_indices])[::-1]]
 
-        # Walk candidates in batches so metadata filters + max_per_document still fill limit
         results: List[Dict[str, Any]] = []
         document_counts: Dict[str, int] = {}
         batch_size = max(limit * 4, 50)
@@ -331,3 +380,6 @@ class VectorStore:
                     return results
 
         return results
+
+
+SQLAlchemyVectorStore = VectorStore

@@ -101,11 +101,22 @@ class DocumentRepository:
     async def list_by_kb(
         self, session: AsyncSession, knowledge_base_id: str
     ) -> List[Tuple[Document, int]]:
+        counts_subq = (
+            select(
+                Chunk.document_id.label("doc_id"),
+                func.count(Chunk.id).label("chunk_count"),
+            )
+            .filter(Chunk.knowledge_base_id == knowledge_base_id)
+            .group_by(Chunk.document_id)
+            .subquery()
+        )
         stmt = (
-            select(Document, func.count(Chunk.id))
-            .outerjoin(Chunk, Chunk.document_id == Document.id)
+            select(
+                Document,
+                func.coalesce(counts_subq.c.chunk_count, 0),
+            )
+            .outerjoin(counts_subq, counts_subq.c.doc_id == Document.id)
             .filter(Document.knowledge_base_id == knowledge_base_id)
-            .group_by(Document.id)
             .order_by(Document.uploaded_at.desc())
         )
         rows = (await session.execute(stmt)).all()

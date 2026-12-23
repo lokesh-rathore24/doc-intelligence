@@ -33,6 +33,12 @@ ui = [
 docx = [
     "python-docx>=1.1.0",
 ]
+postgres = [
+    "asyncpg>=0.29.0",
+]
+mysql = [
+    "aiomysql>=0.2.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",

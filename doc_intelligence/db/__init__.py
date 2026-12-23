@@ -1,6 +1,6 @@
 """Database engine, models, and vector index for Document Intelligence."""
 
-from doc_intelligence.db.database import Database
+from doc_intelligence.db.database import Database, normalize_async_database_url
 from doc_intelligence.db.models import (
     Base,
     Chunk,
@@ -10,10 +10,15 @@ from doc_intelligence.db.models import (
     KnowledgeBase,
     Message,
 )
-from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.db.vector_store import (
+    BaseVectorStore,
+    SQLAlchemyVectorStore,
+    VectorStore,
+)
 
 __all__ = [
     "Base",
+    "BaseVectorStore",
     "Chunk",
     "Conversation",
     "Database",
@@ -21,5 +26,7 @@ __all__ = [
     "Embedding",
     "KnowledgeBase",
     "Message",
+    "SQLAlchemyVectorStore",
     "VectorStore",
+    "normalize_async_database_url",
 ]

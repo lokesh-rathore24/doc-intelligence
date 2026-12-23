@@ -10,8 +10,13 @@
 
 - **`knowledge_bases`**: Isolated namespaces storing custom `system_prompt`, `embedding_model`, `llm_model`, `chunk_size`, `chunk_overlap`, and `chunking_strategy` (`recursive` or `llm`).
 - **`documents`**: Scoped by `knowledge_base_id` (`CASCADE`), storing `content_hash` (SHA-256) for per-KB deduplication, `content_type`, `file_size`, and ingestion `status` (`pending`, `processing`, `ready`, `failed`).
-- **`chunks` & `embeddings`**: Chunks include `knowledge_base_id` and `document_id`; embeddings store pickled `float32` NumPy arrays in `BLOB`.
+- **`chunks` & `embeddings`**: Chunks include `knowledge_base_id` and `document_id`; embeddings store pickled `float32` NumPy arrays in portable `LargeBinary` columns (`BLOB` on SQLite, `BYTEA` on PostgreSQL, `MEDIUMBLOB` on MySQL).
 - **`conversations` & `messages`**: Conversations are bound to a `knowledge_base_id` so chat history never crosses KB boundaries.
+
+## Custom Database & Vector Store Support
+
+- **Database Connectivity (`doc_intelligence/db/database.py`)**: Supports SQLite, PostgreSQL, and MySQL/MariaDB URLs (normalizing sync-style URLs such as `postgresql://` or `mysql://` to async drivers), custom `database_engine_options`, `database_schema` (`schema_translate_map`), `auto_create_tables=False` for external migrations (`Base.metadata`), and bringing an existing `AsyncEngine` or `async_sessionmaker`.
+- **Pluggable Vector Store (`doc_intelligence/db/vector_store.py`)**: `BaseVectorStore` defines the abstract retrieval/storage contract (`add_embeddings`, `search`, `delete_document`, `delete_knowledge_base`) so callers can supply a custom vector backend via `vector_store=...`.
 
 ## Ingestion & Vector Retrieval
 

@@ -16,18 +16,26 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.schema import CreateTable
 
 from app.api.dependencies import get_doc_intelligence
 from app.api.routes import router
 from app.main import app as main_app
 from doc_intelligence import (
     AsyncDocIntelligence,
+    Base,
+    BaseVectorStore,
+    ConfigurationError,
     ConflictError,
+    Database,
     DocIntelligence,
     DocIntelligenceConfig,
     NotFoundError,
     UnsupportedFileError,
     ValidationError,
+    normalize_async_database_url,
 )
 from doc_intelligence.db.vector_store import VectorStore
 from doc_intelligence.ingestion.chunking import Chunker
@@ -560,3 +568,214 @@ async def test_fastapi_app_health_patch_async_upload_and_delete(api_client, tmp_
 
     del_kb = await http.delete(f"/api/v1/knowledge-bases/{kb_id}")
     assert del_kb.status_code == 200
+
+
+# ------------------------------------------------------------------
+# Custom Database & Pluggable Vector Store Tests
+# ------------------------------------------------------------------
+
+
+def test_database_url_normalization_and_cross_dialect_ddl():
+    assert (
+        normalize_async_database_url("postgres://user:pw@host:5432/db")
+        == "postgresql+asyncpg://user:pw@host:5432/db"
+    )
+    assert (
+        normalize_async_database_url("postgresql://user:pw@host:5432/db")
+        == "postgresql+asyncpg://user:pw@host:5432/db"
+    )
+    assert (
+        normalize_async_database_url("mysql://user:pw@host:3306/db")
+        == "mysql+aiomysql://user:pw@host:3306/db"
+    )
+    assert (
+        normalize_async_database_url("sqlite:///./custom.db")
+        == "sqlite+aiosqlite:///./custom.db"
+    )
+    assert (
+        normalize_async_database_url("postgresql+psycopg://user:pw@host:5432/db")
+        == "postgresql+psycopg://user:pw@host:5432/db"
+    )
+    with pytest.raises(ConfigurationError):
+        normalize_async_database_url("   ")
+
+    for dialect in (sqlite.dialect(), postgresql.dialect(), mysql.dialect()):
+        for table in Base.metadata.sorted_tables:
+            ddl = str(CreateTable(table).compile(dialect=dialect))
+            assert table.name in ddl
+
+    with pytest.raises(ConfigurationError):
+        Database("sqlite+aiosqlite:///:memory:", schema="bad-schema;drop")
+
+    db_with_opts = Database(
+        "sqlite+aiosqlite:///:memory:",
+        schema="doc_intel",
+        engine_options={"connect_args": {"timeout": 15}},
+    )
+    assert db_with_opts.schema == "doc_intel"
+
+
+def test_config_from_env_database_settings(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/mydb")
+    monkeypatch.setenv("DOC_INTEL_DB_SCHEMA", "doc_intel")
+    monkeypatch.setenv("DOC_INTEL_AUTO_CREATE_TABLES", "false")
+    monkeypatch.setenv("DOC_INTEL_ENGINE_OPTIONS", '{"pool_size": 8, "max_overflow": 4}')
+
+    cfg = DocIntelligenceConfig.from_env()
+    assert cfg.database_url == "postgresql://u:p@localhost:5432/mydb"
+    assert cfg.database_schema == "doc_intel"
+    assert cfg.auto_create_tables is False
+    assert cfg.database_engine_options == {"pool_size": 8, "max_overflow": 4}
+
+    monkeypatch.setenv("DOC_INTEL_ENGINE_OPTIONS", "not-json")
+    with pytest.raises(ConfigurationError):
+        DocIntelligenceConfig.from_env()
+
+
+@pytest.mark.asyncio
+async def test_bring_your_own_async_engine_and_session_factory(tmp_path: Path):
+    db_file = tmp_path / "shared_app.db"
+    external_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    external_session_factory = async_sessionmaker(
+        external_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    fake_openai = FakeAsyncOpenAI()
+
+    try:
+        # auto_create_tables=False skips schema creation when tables do not exist
+        cfg_no_create = DocIntelligenceConfig(
+            database_url=f"sqlite+aiosqlite:///{db_file}",
+            storage_dir=str(tmp_path / "uploads"),
+            openai_api_key="test-key",
+            auto_create_tables=False,
+        )
+        client_no_create = AsyncDocIntelligence(
+            cfg_no_create,
+            engine=external_engine,
+            session_factory=external_session_factory,
+            openai_client=fake_openai,
+        )
+        await client_no_create.initialize()
+        with pytest.raises(Exception):
+            await client_no_create.list_knowledge_bases()
+        await client_no_create.close()
+
+        # Pre-create schema externally (simulating Alembic), then use shared engine
+        async with external_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with AsyncDocIntelligence(
+            cfg_no_create,
+            engine=external_engine,
+            session_factory=external_session_factory,
+            openai_client=fake_openai,
+        ) as client:
+            kb = await client.create_knowledge_base("Shared DB KB")
+            await client.upload_text(
+                kb.id, "Shared database engine persistence works.", title="shared.txt"
+            )
+            reply = await client.chat(kb.id, "Does shared database engine work?")
+            assert len(reply.sources) >= 1
+
+        # External engine must still be usable after client.close()
+        async with external_session_factory() as s:
+            rows = (await s.execute(Base.metadata.tables["knowledge_bases"].select())).all()
+            assert len(rows) == 1
+    finally:
+        await external_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_custom_pluggable_vector_store(tmp_path: Path):
+    class InMemoryCustomVectorStore(BaseVectorStore):
+        def __init__(self) -> None:
+            self.data = {}
+            self.deleted_docs = []
+            self.deleted_kbs = []
+
+        async def add_embeddings(self, session, knowledge_base_id, items):
+            kb_bucket = self.data.setdefault(knowledge_base_id, {})
+            for chunk_id, doc_id, vec, _model in items:
+                kb_bucket[chunk_id] = (doc_id, np.asarray(vec, dtype=np.float32))
+
+        async def search(
+            self,
+            session,
+            knowledge_base_id,
+            query_embedding,
+            limit=10,
+            min_score=0.3,
+            filters=None,
+            max_per_document=None,
+        ):
+            kb_bucket = self.data.get(knowledge_base_id, {})
+            from sqlalchemy import select
+            from sqlalchemy.orm import selectinload
+            from doc_intelligence.db.models import Chunk
+
+            scored = []
+            for cid, (doc_id, vec) in kb_bucket.items():
+                score = VectorStore._cosine_similarity(query_embedding, vec)
+                if score >= min_score:
+                    scored.append((cid, score))
+            scored.sort(key=lambda x: x[1], reverse=True)
+            top = scored[:limit]
+            if not top:
+                return []
+            stmt = (
+                select(Chunk)
+                .options(selectinload(Chunk.document))
+                .filter(Chunk.id.in_([cid for cid, _ in top]))
+            )
+            chunk_map = {c.id: c for c in (await session.execute(stmt)).scalars().all()}
+            return [
+                {
+                    "chunk_id": cid,
+                    "text": chunk_map[cid].text,
+                    "chunk_index": chunk_map[cid].chunk_index,
+                    "document_id": chunk_map[cid].document_id,
+                    "knowledge_base_id": knowledge_base_id,
+                    "document_filename": chunk_map[cid].document.filename,
+                    "similarity_score": score,
+                    "metadata": chunk_map[cid].meta_data or {},
+                }
+                for cid, score in top
+                if cid in chunk_map
+            ]
+
+        async def delete_document(self, session, knowledge_base_id, document_id):
+            self.deleted_docs.append((knowledge_base_id, document_id))
+            kb_bucket = self.data.get(knowledge_base_id, {})
+            for cid in [k for k, (did, _) in kb_bucket.items() if did == document_id]:
+                kb_bucket.pop(cid, None)
+
+        async def delete_knowledge_base(self, session, knowledge_base_id):
+            self.deleted_kbs.append(knowledge_base_id)
+            self.data.pop(knowledge_base_id, None)
+
+    custom_vs = InMemoryCustomVectorStore()
+    fake_openai = FakeAsyncOpenAI()
+    config = DocIntelligenceConfig(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'custom_vs.db'}",
+        storage_dir=str(tmp_path / "uploads"),
+        openai_api_key="test-key",
+    )
+
+    async with AsyncDocIntelligence(
+        config, vector_store=custom_vs, openai_client=fake_openai
+    ) as client:
+        kb = await client.create_knowledge_base("Custom Vector KB")
+        doc = await client.upload_text(
+            kb.id, "Custom vector store handles embeddings externally.", title="vs.txt"
+        )
+        res = await client.search(kb.id, "external vector store", min_score=0.0)
+        assert res.total_found == 1
+
+        reply = await client.chat(kb.id, "How are embeddings stored?")
+        assert len(reply.sources) == 1
+
+        await client.delete_document(doc.id, kb_id=kb.id)
+        assert (kb.id, doc.id) in custom_vs.deleted_docs
+
+        await client.delete_knowledge_base(kb.id)
+        assert kb.id in custom_vs.deleted_kbs

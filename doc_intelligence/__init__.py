@@ -2,6 +2,14 @@
 
 from doc_intelligence.client import AsyncDocIntelligence, DocIntelligence
 from doc_intelligence.config import DocIntelligenceConfig
+from doc_intelligence.db import (
+    Base,
+    BaseVectorStore,
+    Database,
+    SQLAlchemyVectorStore,
+    VectorStore,
+    normalize_async_database_url,
+)
 from doc_intelligence.exceptions import (
     ConfigurationError,
     ConflictError,
@@ -36,6 +44,8 @@ __version__ = "0.2.0"
 __all__ = [
     "__version__",
     "AsyncDocIntelligence",
+    "Base",
+    "BaseVectorStore",
     "ChatMessage",
     "ChatRequest",
     "ChatResponse",
@@ -45,6 +55,7 @@ __all__ = [
     "ConversationDetail",
     "ConversationListResponse",
     "ConversationSummary",
+    "Database",
     "DocIntelligence",
     "DocIntelligenceConfig",
     "DocIntelligenceError",
@@ -57,9 +68,12 @@ __all__ = [
     "KnowledgeBaseUpdate",
     "MessageInfo",
     "NotFoundError",
+    "SQLAlchemyVectorStore",
     "SearchRequest",
     "SearchResponse",
     "SourceCitation",
     "UnsupportedFileError",
     "ValidationError",
+    "VectorStore",
+    "normalize_async_database_url",
 ]

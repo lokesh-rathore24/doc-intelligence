@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Literal, Optional
+from typing import Any, Dict, Literal, Optional
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from doc_intelligence.exceptions import ConfigurationError
+
 load_dotenv()
+
+
+def _parse_bool(value: Optional[str], default: bool) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 class DocIntelligenceConfig(BaseModel):
@@ -16,7 +25,25 @@ class DocIntelligenceConfig(BaseModel):
 
     database_url: str = Field(
         default="sqlite+aiosqlite:///./rag_pipeline.db",
-        description="SQLAlchemy async database URL.",
+        description=(
+            "SQLAlchemy database URL (e.g. sqlite+aiosqlite:///..., "
+            "postgresql+asyncpg://..., postgresql://..., mysql+aiomysql://...)."
+        ),
+    )
+    database_schema: Optional[str] = Field(
+        default=None,
+        description="Optional database schema name (e.g. for PostgreSQL multi-schema setups).",
+    )
+    database_engine_options: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Extra keyword arguments forwarded to SQLAlchemy create_async_engine "
+            "(e.g. pool_size, max_overflow, pool_pre_ping, pool_recycle, connect_args)."
+        ),
+    )
+    auto_create_tables: bool = Field(
+        default=True,
+        description="Automatically create tables on initialize(). Set False when managing migrations externally.",
     )
     storage_dir: Optional[str] = Field(
         default="./data/uploads",
@@ -59,9 +86,29 @@ class DocIntelligenceConfig(BaseModel):
     @classmethod
     def from_env(cls, **overrides) -> "DocIntelligenceConfig":
         """Build configuration from environment variables with optional keyword overrides."""
-        env_values = {
+        raw_engine_opts = os.getenv("DOC_INTEL_ENGINE_OPTIONS")
+        parsed_engine_opts: Optional[Dict[str, Any]] = None
+        if raw_engine_opts:
+            try:
+                loaded = json.loads(raw_engine_opts)
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError(
+                    f"DOC_INTEL_ENGINE_OPTIONS must be valid JSON: {exc}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise ConfigurationError(
+                    "DOC_INTEL_ENGINE_OPTIONS must be a JSON object"
+                )
+            parsed_engine_opts = loaded
+
+        env_values: Dict[str, Any] = {
             "database_url": os.getenv(
                 "DATABASE_URL", "sqlite+aiosqlite:///./rag_pipeline.db"
+            ),
+            "database_schema": os.getenv("DOC_INTEL_DB_SCHEMA"),
+            "database_engine_options": parsed_engine_opts,
+            "auto_create_tables": _parse_bool(
+                os.getenv("DOC_INTEL_AUTO_CREATE_TABLES"), True
             ),
             "storage_dir": os.getenv("DOC_INTEL_STORAGE_DIR", "./data/uploads"),
             "openai_api_key": os.getenv("OPENAI_API_KEY"),
@@ -74,7 +121,6 @@ class DocIntelligenceConfig(BaseModel):
                 "DEFAULT_CHUNKING_STRATEGY", "recursive"
             ),
         }
-        # Strip None values from unset optional env vars unless explicitly overridden
         cleaned = {k: v for k, v in env_values.items() if v is not None}
         cleaned.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**cleaned)

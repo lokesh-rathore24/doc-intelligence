@@ -8,7 +8,7 @@ import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.config import DocIntelligenceConfig
-from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.db.vector_store import BaseVectorStore
 from doc_intelligence.exceptions import ValidationError
 from doc_intelligence.ingestion.embeddings import EmbeddingService
 from doc_intelligence.repositories.knowledge_base_repo import KnowledgeBaseRepository
@@ -24,7 +24,7 @@ class SearchService:
         config: DocIntelligenceConfig,
         kb_repo: KnowledgeBaseRepository,
         embedding_service: EmbeddingService,
-        vector_store: VectorStore,
+        vector_store: BaseVectorStore,
     ) -> None:
         self.config = config
         self.kb_repo = kb_repo

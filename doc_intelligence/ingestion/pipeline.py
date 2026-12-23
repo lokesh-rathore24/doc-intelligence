@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.config import DocIntelligenceConfig
 from doc_intelligence.db.models import Document, KnowledgeBase
-from doc_intelligence.db.vector_store import VectorStore
+from doc_intelligence.db.vector_store import BaseVectorStore
 from doc_intelligence.exceptions import ValidationError
 from doc_intelligence.ingestion.chunking import Chunker
 from doc_intelligence.ingestion.embeddings import EmbeddingService
@@ -33,7 +33,7 @@ class IngestionPipeline:
         config: DocIntelligenceConfig,
         kb_repo: KnowledgeBaseRepository,
         doc_repo: DocumentRepository,
-        vector_store: VectorStore,
+        vector_store: BaseVectorStore,
         extractor: DocumentExtractor,
         embedding_service: EmbeddingService,
         file_storage: LocalFileStorage,
