@@ -1,0 +1,7 @@
+service_name,owner_team,tier,runtime,port,health_endpoint,notes
+api-gateway,platform-core,tier-1,go-1.22,8080,/healthz,Public TLS ingress and rate limiting
+auth-token-service,identity,tier-1,python-3.11,8081,/health,OAuth 2.0 token issuance and revocation
+billing-ledger,revenue-ops,tier-1,java-21,8082,/actuator/health,Double-entry usage metering and invoicing
+notification-worker,messaging,tier-2,node-20,8083,/ready,Email webhook and push notification dispatch
+search-indexer,data-platform,tier-2,python-3.11,8084,/health,Document chunking and vector index synchronization
+analytics-aggregator,data-platform,tier-3,rust-1.78,8085,/status,Hourly rollup jobs for usage dashboards

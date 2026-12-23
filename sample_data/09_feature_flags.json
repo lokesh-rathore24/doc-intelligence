@@ -1,0 +1,30 @@
+{
+  "environment": "production",
+  "updated_at": "2025-10-01T12:00:00Z",
+  "flags": [
+    {
+      "key": "streaming_sse_responses",
+      "enabled": true,
+      "rollout_percentage": 100,
+      "description": "Enable Server-Sent Events token streaming for chat completions."
+    },
+    {
+      "key": "semantic_llm_chunking",
+      "enabled": true,
+      "rollout_percentage": 25,
+      "description": "Allow opt-in LLM-based semantic document chunking on knowledge bases."
+    },
+    {
+      "key": "multi_region_read_replicas",
+      "enabled": false,
+      "rollout_percentage": 0,
+      "description": "Route read-heavy vector metadata queries to regional database replicas."
+    },
+    {
+      "key": "strict_sha256_dedup",
+      "enabled": true,
+      "rollout_percentage": 100,
+      "description": "Skip re-indexing identical document bytes within the same knowledge base."
+    }
+  ]
+}

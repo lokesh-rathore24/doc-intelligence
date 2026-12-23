@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Platform Release v4.2 Notes</title>
+  <style>
+    body { font-family: sans-serif; color: #1e293b; }
+    .badge { background: #e2e8f0; padding: 2px 6px; }
+  </style>
+  <script>
+    console.log("Release notes page loaded");
+  </script>
+</head>
+<body>
+  <h1>Release v4.2 Changelog &amp; Migration Notes</h1>
+  <p>Published: October 14. This release introduces streaming webhook delivery, regional read replicas, and strict schema validation for ingestion pipelines.</p>
+
+  <h2>Highlights</h2>
+  <ul>
+    <li><strong>Streaming Webhooks:</strong> Sub-second event dispatch with HMAC-SHA256 payload signatures and automatic exponential backoff up to 6 retries.</li>
+    <li><strong>Read Replica Routing:</strong> Analytics queries automatically route to read replicas when consistency tolerance is set to eventual.</li>
+    <li><strong>Batch Export API:</strong> Supports asynchronous CSV and JSONL archive generation up to 500,000 rows per job.</li>
+  </ul>
+
+  <h2>Breaking Changes &amp; Deprecations</h2>
+  <p>Legacy v1 pagination parameters (<code>offset</code> and <code>limit</code>) are deprecated in favor of opaque cursor tokens (<code>next_cursor</code>). Support for v1 pagination ends in Release v5.0.</p>
+</body>
+</html>

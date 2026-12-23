@@ -1,0 +1,7 @@
+2025-10-12T08:14:02Z INFO  gateway request_id=req_9a12b3 status=200 latency_ms=24 route=/api/v1/health
+2025-10-12T08:14:19Z INFO  worker  job_id=job_4410 action=ingest_completed doc_id=doc_7731 chunks=18 duration_ms=612
+2025-10-12T08:15:03Z WARN  gateway request_id=req_9a18f0 status=429 latency_ms=8 reason=rate_limit_exceeded tenant=tenant_alpha
+2025-10-12T08:16:44Z ERROR upstream service=embedding-api status=503 latency_ms=3012 attempt=1 action=retry_scheduled backoff_s=2
+2025-10-12T08:16:46Z INFO  upstream service=embedding-api status=200 latency_ms=145 attempt=2 action=recovered
+2025-10-12T08:18:11Z WARN  circuit-breaker target=webhook-dispatcher state=half_open success_rate=0.92
+2025-10-12T08:19:00Z INFO  circuit-breaker target=webhook-dispatcher state=closed reason=probe_healthy

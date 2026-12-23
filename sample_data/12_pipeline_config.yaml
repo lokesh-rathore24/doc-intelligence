@@ -1,0 +1,23 @@
+pipeline:
+  name: anonymised-analytics-ingest
+  version: "2.1"
+  schedule_cron: "0 * * * *"
+
+storage:
+  staging_bucket: s3://example-analytics-bucket/staging/
+  archive_bucket: s3://example-analytics-bucket/archive/
+  encryption: AES256
+  retention_days: 90
+
+processing:
+  batch_size: 500
+  max_concurrency: 8
+  deduplicate_by: sha256
+  supported_formats:
+    - csv
+    - json
+    - parquet
+
+notifications:
+  on_failure: pagerduty-data-oncall
+  on_sla_breach_minutes: 30

@@ -1,0 +1,20 @@
+Q3 Infrastructure Planning Meeting Notes
+Date: September 18
+Attendees: Platform Lead, Storage Architect, SRE Lead, Security Engineer
+
+Agenda & Decisions:
+1. Kubernetes Cluster Sizing
+   - Standardize worker node pools on 8 vCPU / 32 GiB memory instances.
+   - Enable cluster autoscaler with a minimum of 3 nodes per availability zone and a burst cap of 24 nodes.
+
+2. Backup & Retention Policy
+   - Automated encrypted database snapshots run every 6 hours and retain for 35 days.
+   - Point-in-time recovery (PITR) write-ahead logs are archived continuously to cross-region object storage.
+
+3. Observability Targets
+   - Enforce structured JSON logging with trace_id and span_id correlation across all backend services.
+   - Reduce metrics scrape interval from 30s to 15s for gateway and queue depth dashboards.
+
+Action Items:
+- SRE Lead: Roll out updated alert thresholds before October 1.
+- Security Engineer: Complete annual key-rotation drill and verify audit log immutability.
