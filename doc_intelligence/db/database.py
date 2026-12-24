@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
-from sqlalchemy import event, text
+from sqlalchemy import event, inspect as sa_inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -67,6 +67,140 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
                     parents=True, exist_ok=True
                 )
             return
+
+
+def _qualified_table(sync_conn, table_name: str, schema: Optional[str]) -> str:
+    preparer = sync_conn.dialect.identifier_preparer
+    q_table = preparer.quote(table_name)
+    if schema:
+        return f"{preparer.quote(schema)}.{q_table}"
+    return q_table
+
+
+def _reconcile_legacy_schema(sync_conn, schema: Optional[str]) -> bool:
+    """
+    Safely add columns introduced in newer releases to existing databases.
+
+    Returns True if an older SQLite ``conversations`` table requires an
+    out-of-transaction rebuild to drop ``NOT NULL`` on ``knowledge_base_id``.
+    """
+    inspector = sa_inspect(sync_conn)
+    existing_tables = set(inspector.get_table_names(schema=schema))
+    dialect_name = sync_conn.dialect.name
+    needs_sqlite_conv_rebuild = False
+
+    if "knowledge_bases" in existing_tables:
+        kb_cols = {
+            col["name"]
+            for col in inspector.get_columns("knowledge_bases", schema=schema)
+        }
+        q_kb = _qualified_table(sync_conn, "knowledge_bases", schema)
+        if "embedding_provider" not in kb_cols:
+            sync_conn.execute(
+                text(
+                    f"ALTER TABLE {q_kb} ADD COLUMN embedding_provider "
+                    "VARCHAR(32) NOT NULL DEFAULT 'openai'"
+                )
+            )
+            sync_conn.execute(
+                text(
+                    f"UPDATE {q_kb} SET embedding_provider = 'gemini' "
+                    "WHERE LOWER(embedding_model) LIKE 'gemini-%' "
+                    "OR LOWER(embedding_model) LIKE 'text-embedding-004%' "
+                    "OR LOWER(embedding_model) LIKE 'embedding-001%'"
+                )
+            )
+            logger.info("Migrated legacy table 'knowledge_bases': added embedding_provider")
+        if "llm_provider" not in kb_cols:
+            sync_conn.execute(
+                text(
+                    f"ALTER TABLE {q_kb} ADD COLUMN llm_provider "
+                    "VARCHAR(32) NOT NULL DEFAULT 'openai'"
+                )
+            )
+            sync_conn.execute(
+                text(
+                    f"UPDATE {q_kb} SET llm_provider = 'gemini' "
+                    "WHERE LOWER(llm_model) LIKE 'gemini-%' "
+                    "OR LOWER(llm_model) LIKE 'models/gemini-%'"
+                )
+            )
+            logger.info("Migrated legacy table 'knowledge_bases': added llm_provider")
+
+    if "agents" in existing_tables:
+        ag_cols = {
+            col["name"] for col in inspector.get_columns("agents", schema=schema)
+        }
+        q_ag = _qualified_table(sync_conn, "agents", schema)
+        if "llm_provider" not in ag_cols:
+            sync_conn.execute(
+                text(f"ALTER TABLE {q_ag} ADD COLUMN llm_provider VARCHAR(32)")
+            )
+            sync_conn.execute(
+                text(
+                    f"UPDATE {q_ag} SET llm_provider = 'gemini' "
+                    "WHERE LOWER(llm_model) LIKE 'gemini-%' "
+                    "OR LOWER(llm_model) LIKE 'models/gemini-%'"
+                )
+            )
+            sync_conn.execute(
+                text(
+                    f"UPDATE {q_ag} SET llm_provider = 'openai' "
+                    "WHERE llm_provider IS NULL AND ("
+                    "LOWER(llm_model) LIKE 'gpt-%' "
+                    "OR LOWER(llm_model) LIKE 'o1%' "
+                    "OR LOWER(llm_model) LIKE 'o3%' "
+                    "OR LOWER(llm_model) LIKE 'o4%')"
+                )
+            )
+            logger.info("Migrated legacy table 'agents': added llm_provider")
+
+    if "conversations" in existing_tables:
+        conv_cols = {
+            col["name"]: col
+            for col in inspector.get_columns("conversations", schema=schema)
+        }
+        q_conv = _qualified_table(sync_conn, "conversations", schema)
+        if "agent_id" not in conv_cols:
+            sync_conn.execute(
+                text(f"ALTER TABLE {q_conv} ADD COLUMN agent_id VARCHAR(64)")
+            )
+            existing_indexes = {
+                idx.get("name")
+                for idx in inspector.get_indexes("conversations", schema=schema)
+            }
+            if "ix_conversations_agent_id" not in existing_indexes:
+                sync_conn.execute(
+                    text(
+                        f"CREATE INDEX ix_conversations_agent_id ON {q_conv} (agent_id)"
+                    )
+                )
+            logger.info("Migrated legacy table 'conversations': added agent_id")
+
+        kb_col = conv_cols.get("knowledge_base_id")
+        if kb_col is not None and kb_col.get("nullable") is False:
+            if dialect_name == "sqlite":
+                needs_sqlite_conv_rebuild = True
+            elif dialect_name == "postgresql":
+                sync_conn.execute(
+                    text(
+                        f"ALTER TABLE {q_conv} ALTER COLUMN knowledge_base_id DROP NOT NULL"
+                    )
+                )
+                logger.info(
+                    "Migrated legacy PostgreSQL 'conversations.knowledge_base_id' to nullable"
+                )
+            elif dialect_name in ("mysql", "mariadb"):
+                sync_conn.execute(
+                    text(
+                        f"ALTER TABLE {q_conv} MODIFY COLUMN knowledge_base_id VARCHAR(64) NULL"
+                    )
+                )
+                logger.info(
+                    "Migrated legacy MySQL 'conversations.knowledge_base_id' to nullable"
+                )
+
+    return needs_sqlite_conv_rebuild
 
 
 class Database:
@@ -172,6 +306,7 @@ class Database:
             )
             return
 
+        needs_sqlite_conv_rebuild = False
         async with self.engine.begin() as conn:
             if self.schema:
                 dialect_name = conn.dialect.name
@@ -185,11 +320,79 @@ class Database:
                     schema_translate_map={None: self.schema}
                 )
             await conn.run_sync(Base.metadata.create_all)
+            needs_sqlite_conv_rebuild = await conn.run_sync(
+                _reconcile_legacy_schema, self.schema
+            )
+
+        if needs_sqlite_conv_rebuild:
+            await self._rebuild_sqlite_conversations_nullable()
+
         logger.info(
             "Database schema ready (url=%s, schema=%s)",
             redact_database_url(self.database_url),
             self.schema,
         )
+
+    async def _rebuild_sqlite_conversations_nullable(self) -> None:
+        """Rebuild legacy SQLite conversations table so knowledge_base_id allows NULL."""
+        if self.engine is None:
+            return
+        async with self.engine.connect() as conn:
+            ac = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await ac.execute(text("PRAGMA foreign_keys=OFF"))
+            try:
+                await ac.execute(text("BEGIN IMMEDIATE"))
+                await ac.execute(
+                    text(
+                        """
+                        CREATE TABLE conversations__migrated (
+                            id VARCHAR(64) NOT NULL PRIMARY KEY,
+                            knowledge_base_id VARCHAR(64) REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                            agent_id VARCHAR(64) REFERENCES agents(id) ON DELETE SET NULL,
+                            title VARCHAR(255),
+                            created_at DATETIME NOT NULL,
+                            updated_at DATETIME NOT NULL,
+                            meta_data JSON
+                        )
+                        """
+                    )
+                )
+                await ac.execute(
+                    text(
+                        """
+                        INSERT INTO conversations__migrated
+                            (id, knowledge_base_id, agent_id, title, created_at, updated_at, meta_data)
+                        SELECT
+                            id, knowledge_base_id, agent_id, title, created_at, updated_at, meta_data
+                        FROM conversations
+                        """
+                    )
+                )
+                await ac.execute(text("DROP TABLE conversations"))
+                await ac.execute(
+                    text("ALTER TABLE conversations__migrated RENAME TO conversations")
+                )
+                await ac.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_conversations_knowledge_base_id "
+                        "ON conversations (knowledge_base_id)"
+                    )
+                )
+                await ac.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_conversations_agent_id "
+                        "ON conversations (agent_id)"
+                    )
+                )
+                await ac.execute(text("COMMIT"))
+                logger.info(
+                    "Migrated legacy SQLite 'conversations' table to allow nullable knowledge_base_id"
+                )
+            except Exception:
+                await ac.execute(text("ROLLBACK"))
+                raise
+            finally:
+                await ac.execute(text("PRAGMA foreign_keys=ON"))
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

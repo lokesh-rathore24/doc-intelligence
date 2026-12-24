@@ -1544,3 +1544,117 @@ async def test_schedule_document_upload_avoids_retaining_bytes_on_disk_storage(
         done_info = await client.process_pending_document(kb.id, info.id, buffered)
         assert done_info.status == "ready"
         assert done_info.chunk_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_sqlite_schema_auto_migration(tmp_path: Path):
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    con = sqlite3.connect(db_file)
+    con.executescript(
+        """
+        CREATE TABLE knowledge_bases (
+            id VARCHAR(64) PRIMARY KEY NOT NULL,
+            name VARCHAR(200) NOT NULL UNIQUE,
+            description TEXT,
+            system_prompt TEXT,
+            embedding_model VARCHAR(128) NOT NULL,
+            llm_model VARCHAR(128) NOT NULL,
+            chunk_size INTEGER NOT NULL,
+            chunk_overlap INTEGER NOT NULL,
+            min_chunk_size INTEGER NOT NULL,
+            chunking_strategy VARCHAR(32) NOT NULL,
+            meta_data JSON,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE TABLE agents (
+            id VARCHAR(64) PRIMARY KEY NOT NULL,
+            name VARCHAR(200) NOT NULL UNIQUE,
+            description TEXT,
+            system_prompt TEXT NOT NULL,
+            llm_model VARCHAR(128),
+            temperature FLOAT NOT NULL,
+            max_tokens INTEGER,
+            use_knowledge_base BOOLEAN NOT NULL,
+            retrieval_limit INTEGER NOT NULL,
+            min_similarity_score FLOAT NOT NULL,
+            max_per_document INTEGER,
+            default_filters JSON,
+            meta_data JSON,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE TABLE conversations (
+            id VARCHAR(64) PRIMARY KEY NOT NULL,
+            knowledge_base_id VARCHAR(64) NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+            title VARCHAR(255),
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            meta_data JSON
+        );
+        CREATE TABLE messages (
+            id VARCHAR(64) PRIMARY KEY NOT NULL,
+            conversation_id VARCHAR(64) NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            role VARCHAR(32) NOT NULL,
+            content TEXT NOT NULL,
+            created_at DATETIME NOT NULL,
+            meta_data JSON
+        );
+        INSERT INTO knowledge_bases VALUES (
+            'kb-legacy-1', 'Legacy OpenAI', NULL, NULL,
+            'text-embedding-3-small', 'gpt-3.5-turbo',
+            2000, 200, 200, 'recursive', '{}',
+            '2026-01-01 00:00:00', '2026-01-01 00:00:00'
+        );
+        INSERT INTO knowledge_bases VALUES (
+            'kb-legacy-2', 'Legacy Gemini', NULL, NULL,
+            'gemini-embedding-001', 'gemini-2.5-flash',
+            2000, 200, 200, 'recursive', '{}',
+            '2026-01-01 00:00:00', '2026-01-01 00:00:00'
+        );
+        INSERT INTO agents VALUES (
+            'ag-legacy-1', 'Legacy Agent', NULL, 'Be concise.',
+            'gemini-2.5-flash', 0.5, NULL, 1, 10, 0.3, 3, '{}', '{}',
+            '2026-01-01 00:00:00', '2026-01-01 00:00:00'
+        );
+        INSERT INTO conversations VALUES (
+            'conv-legacy-1', 'kb-legacy-1', 'Old Chat',
+            '2026-01-01 00:00:00', '2026-01-01 00:00:00', '{}'
+        );
+        INSERT INTO messages VALUES (
+            'msg-legacy-1', 'conv-legacy-1', 'user', 'Preserved message?',
+            '2026-01-01 00:00:00', '{}'
+        );
+        """
+    )
+    con.commit()
+    con.close()
+
+    fake_openai = FakeAsyncOpenAI()
+    cfg = DocIntelligenceConfig(
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        storage_dir=str(tmp_path / "uploads"),
+        openai_api_key="test-key",
+    )
+    async with AsyncDocIntelligence(cfg, openai_client=fake_openai) as client:
+        kbs = {kb.name: kb for kb in await client.list_knowledge_bases()}
+        assert kbs["Legacy OpenAI"].embedding_provider == "openai"
+        assert kbs["Legacy OpenAI"].llm_provider == "openai"
+        assert kbs["Legacy Gemini"].embedding_provider == "gemini"
+        assert kbs["Legacy Gemini"].llm_provider == "gemini"
+
+        agents = await client.list_agents()
+        assert len(agents) == 1
+        assert agents[0].llm_provider == "gemini"
+
+        conv = await client.get_conversation("conv-legacy-1")
+        assert len(conv.messages) == 1
+        assert conv.messages[0].content == "Preserved message?"
+
+        # New KB creation and prompt-only Agent chat (nullable knowledge_base_id) both work
+        new_kb = await client.create_knowledge_base("Fresh KB")
+        assert new_kb.embedding_provider == "openai"
+        reply = await client.chat_with_agent(agents[0].id, "Hello without KB!", llm_provider="openai", llm_model="gpt-3.5-turbo")
+        assert reply.knowledge_base_id is None
