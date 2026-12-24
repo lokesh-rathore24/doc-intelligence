@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -23,6 +24,8 @@ from ui.styles import (  # noqa: E402
     score_variant,
     status_variant,
 )
+
+STREAMLIT_APP_PATH = str(Path(__file__).resolve().parent.parent / "streamlit_app.py")
 
 
 class _FakeResponse:
@@ -465,7 +468,7 @@ def test_streamlit_offline_onboarding(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = _FakeBackend(online=False)
     _install_backend(monkeypatch, backend)
 
-    at = AppTest.from_file("streamlit_app.py")
+    at = AppTest.from_file(STREAMLIT_APP_PATH)
     at.run(timeout=15)
     assert not at.exception
     assert any("Cannot connect to Document Intelligence API" in m.value for m in at.markdown)
@@ -478,7 +481,7 @@ def test_streamlit_full_workspace_flows(monkeypatch: pytest.MonkeyPatch) -> None
     backend.seed_agent("agent-1", "SLA Specialist", ["kb-1"])
     _install_backend(monkeypatch, backend)
 
-    at = AppTest.from_file("streamlit_app.py")
+    at = AppTest.from_file(STREAMLIT_APP_PATH)
     at.run(timeout=15)
     assert not at.exception
 
@@ -613,7 +616,7 @@ def test_streamlit_start_builtin_api_button(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(emb, "ensure_embedded_api", _fake_ensure_embedded)
 
-    at = AppTest.from_file("streamlit_app.py")
+    at = AppTest.from_file(STREAMLIT_APP_PATH)
     at.run(timeout=15)
     assert not at.exception
     assert any("Cannot connect to Document Intelligence API" in m.value for m in at.markdown)
