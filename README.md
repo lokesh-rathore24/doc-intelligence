@@ -369,22 +369,66 @@ Runnable scripts are available in [examples/](examples):
 
 ## Optional Server & UI
 
-This repository also ships an optional FastAPI REST service and Streamlit UI built on top of `doc_intelligence`:
+This repository also ships an optional FastAPI REST service and an interactive **Streamlit Studio UI** built on top of `doc_intelligence`:
 
-- **FastAPI Server** (`pip install -e ".[server]"`):
-  ```bash
-  uvicorn app.main:app --host 0.0.0.0 --port 8000
-  ```
-  - Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
-  - Configure the backend database and storage using `DATABASE_URL`, `DOC_INTEL_DB_SCHEMA`, `DOC_INTEL_AUTO_CREATE_TABLES`, `DOC_INTEL_ENGINE_OPTIONS`, `DOC_INTEL_STORAGE_DIR`, `LOG_LEVEL`, and `LOG_FORMAT`.
-  - Set `LOAD_SAMPLE_DATA=true` (optional `SAMPLE_KB_NAME`) to seed `./sample_data` into a knowledge base on startup.
-  - Or run via Docker Compose (`LOAD_SAMPLE_DATA=true docker compose up --build`), which persists SQLite/uploads under `./data`.
-  - See [docs/api_docs.md](docs/api_docs.md), [docs/design.md](docs/design.md), and [docs/setup_guide.md](docs/setup_guide.md) for endpoint details.
+### FastAPI REST Server
 
-- **Streamlit UI** (`pip install -e ".[ui]"`):
-  ```bash
-  streamlit run streamlit_app.py
-  ```
+Install with `pip install -e ".[server]"` and start the backend:
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+- Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
+- Configure the backend database and storage using `DATABASE_URL`, `DOC_INTEL_DB_SCHEMA`, `DOC_INTEL_AUTO_CREATE_TABLES`, `DOC_INTEL_ENGINE_OPTIONS`, `DOC_INTEL_STORAGE_DIR`, `LOG_LEVEL`, and `LOG_FORMAT`.
+- Set `LOAD_SAMPLE_DATA=true` (optional `SAMPLE_KB_NAME`) to seed `./sample_data` into a knowledge base on startup.
+- Or run via Docker Compose (`LOAD_SAMPLE_DATA=true docker compose up --build`), which persists SQLite/uploads under `./data`.
+- See [docs/api_docs.md](docs/api_docs.md), [docs/design.md](docs/design.md), and [docs/setup_guide.md](docs/setup_guide.md) for endpoint details.
+
+### Streamlit Studio (`streamlit_app.py`)
+
+Install with `pip install -e ".[ui]"` (or `pip install -e ".[all]"`), ensure the FastAPI server is running, and launch the studio:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+Point the UI to a custom backend URL via the sidebar **Server Connection** panel or `DOC_INTEL_API_URL` (defaults to `http://localhost:8000`).
+
+<p align="center">
+  <img src="docs/streamlit_chat.png" alt="Document Intelligence Studio — Chat Workspace" width="900" />
+</p>
+
+The Studio organizes workflows into five dedicated workspaces:
+
+- **Chat** — Stream grounded answers in **Knowledge Base** or **Agent** mode with inline retrieval/model parameter controls, system prompt inspection, starter prompts, color-coded source citations, token usage pills, sidebar conversation history, and Markdown export.
+- **Documents** — Drag-and-drop multi-format files (`.pdf`, `.md`, `.markdown`, `.txt`, `.csv`, `.json`, `.log`, `.rst`, `.yaml`, `.yml`, `.html`, `.htm`, `.docx`) or paste raw notes, toggle SHA-256 deduplication and background async indexing, and filter your document library.
+- **Semantic Search** — Inspect raw vector retrieval with live tuning for `limit`, `min_score`, `max_per_document`, and document/file-type/JSON metadata filters before chatting.
+- **Knowledge Bases** — Create, inspect, and edit isolated knowledge bases (system prompts, LLM providers/models, and chunking parameters) with confirmation-guarded deletion.
+- **Agents** — Configure specialized AI Agents with custom personas, single- or multi-KB bindings, model overrides, and retrieval thresholds.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Documents &amp; Ingestion</strong><br />
+      <img src="docs/streamlit_documents.png" alt="Documents Workspace" width="430" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Semantic Search Playground</strong><br />
+      <img src="docs/streamlit_search.png" alt="Semantic Search Workspace" width="430" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Knowledge Base Studio</strong><br />
+      <img src="docs/streamlit_knowledge_bases.png" alt="Knowledge Base Studio" width="430" />
+    </td>
+    <td align="center" width="50%">
+      <strong>AI Agent Studio</strong><br />
+      <img src="docs/streamlit_agents.png" alt="AI Agent Studio" width="430" />
+    </td>
+  </tr>
+</table>
 
 ---
 
