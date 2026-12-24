@@ -107,6 +107,9 @@ def ensure_session_defaults(default_api_url: str) -> None:
         "chat_max_tokens": 0,
         "_synced_chat_target": None,
         "_confirm_delete": None,
+        "embedded_api_requested": False,
+        "_custom_api_url_set": False,
+        "_embedded_api_active": False,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -430,14 +433,41 @@ def render_conversation_sidebar(base_url: str, list_path: str) -> None:
             st.rerun()
 
 
-def render_api_offline_view(base_url: str, error_detail: Optional[str]) -> None:
+def render_api_offline_view(
+    base_url: str,
+    error_detail: Optional[str],
+    *,
+    embedded_error: Optional[str] = None,
+) -> None:
     """Display a clean onboarding & troubleshooting screen when API is unreachable."""
     render_empty_state(
         "Cannot connect to Document Intelligence API",
-        f"No response from {base_url}. Start the FastAPI backend or update the Server URL in the sidebar.",
+        f"No response from {base_url}. Start the built-in API server below, launch uvicorn manually, or update the Server URL in the sidebar.",
     )
-    if error_detail:
+    if embedded_error:
+        st.error(f"Embedded API failed to start: {embedded_error}")
+    elif error_detail:
         st.caption(f"Connection detail: `{error_detail}`")
+
+    b1, b2, _ = st.columns([1.6, 1.3, 2.1])
+    if b1.button(
+        "Start Built-in API Server",
+        type="primary",
+        key="start_embedded_api_btn",
+        **icon_kwargs(st.button, ":material/play_circle:"),
+        **stretch_kwargs(st.button),
+    ):
+        st.session_state.embedded_api_requested = True
+        st.session_state._custom_api_url_set = False
+        st.rerun()
+
+    if b2.button(
+        "Retry Connection",
+        key="retry_api_conn_btn",
+        **icon_kwargs(st.button, ":material/refresh:"),
+        **stretch_kwargs(st.button),
+    ):
+        st.rerun()
 
     col1, col2 = st.columns(2)
     with col1:
@@ -447,16 +477,11 @@ def render_api_offline_view(base_url: str, error_detail: Optional[str]) -> None:
                 "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload",
                 language="bash",
             )
-            st.caption("Optionally set `LOAD_SAMPLE_DATA=true` to seed sample documents.")
+            st.caption(
+                "Or set `DOC_INTEL_EMBEDDED_API=true` before running `streamlit run streamlit_app.py`."
+            )
     with col2:
         with st.container(border=True):
             st.subheader("Or Start with Docker Compose")
             st.code("docker compose up --build", language="bash")
             st.caption("Verify health at `http://localhost:8000/health` once running.")
-
-    if st.button(
-        "Retry Connection",
-        type="primary",
-        **icon_kwargs(st.button, ":material/refresh:"),
-    ):
-        st.rerun()

@@ -387,13 +387,18 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ### Streamlit Studio (`streamlit_app.py`)
 
-Install with `pip install -e ".[ui]"` (or `pip install -e ".[all]"`), ensure the FastAPI server is running, and launch the studio:
+Install with `pip install -e ".[all]"` (or `pip install -r requirements.txt`), then launch either alongside a running FastAPI server or in single-command **embedded API mode**:
 
 ```bash
+# Separate backend + UI:
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 streamlit run streamlit_app.py
+
+# Or single-command embedded mode (starts FastAPI in-process):
+DOC_INTEL_EMBEDDED_API=true streamlit run streamlit_app.py
 ```
 
-Point the UI to a custom backend URL via the sidebar **Server Connection** panel or `DOC_INTEL_API_URL` (defaults to `http://localhost:8000`).
+Point the UI to an external backend via the sidebar **Server Connection** panel or `DOC_INTEL_API_URL` (defaults to `http://localhost:8000`). When deploying to **Streamlit Community Cloud**, `streamlit_app.py` automatically syncs `st.secrets` into environment variables and auto-starts the embedded FastAPI backend if `DOC_INTEL_API_URL` is not set (or set `DOC_INTEL_EMBEDDED_API = "true"` in Secrets). For persistent data across Streamlit Cloud restarts, configure an external PostgreSQL `DATABASE_URL`, set `DOC_INTEL_STORAGE_DIR = ""`, and uncomment `asyncpg` in [requirements.txt](requirements.txt).
 
 <p align="center">
   <img src="docs/streamlit_chat.png" alt="Document Intelligence Studio — Chat Workspace" width="900" />

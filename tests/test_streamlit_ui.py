@@ -12,6 +12,10 @@ st = pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from ui.api import check_health, stream_chat_events  # noqa: E402
+from ui.embedded import (  # noqa: E402
+    should_auto_start_embedded_api,
+    sync_secrets_to_env,
+)
 from ui.styles import (  # noqa: E402
     escape_html,
     format_bytes,
@@ -551,3 +555,72 @@ def test_streamlit_full_workspace_flows(monkeypatch: pytest.MonkeyPatch) -> None
     edit_ag_btn.click().run(timeout=15)
     assert not at.exception
     assert at.session_state["editing_agent_id"] is not None
+
+
+def test_embedded_secrets_sync_and_auto_start_logic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import ui.embedded as emb
+
+    monkeypatch.delenv("DOC_INTEL_EMBEDDED_API", raising=False)
+    monkeypatch.delenv("DOC_INTEL_API_URL", raising=False)
+    monkeypatch.setattr(emb, "is_streamlit_cloud", lambda: False)
+    assert should_auto_start_embedded_api() is False
+
+    monkeypatch.setenv("DOC_INTEL_EMBEDDED_API", "true")
+    assert should_auto_start_embedded_api() is True
+
+    monkeypatch.setenv("DOC_INTEL_EMBEDDED_API", "auto")
+    monkeypatch.setattr(emb, "is_streamlit_cloud", lambda: True)
+    assert should_auto_start_embedded_api() is True
+
+    monkeypatch.setenv("DOC_INTEL_API_URL", "https://api.example.com")
+    assert should_auto_start_embedded_api() is False
+
+    # Test secrets -> os.environ syncing without overriding existing env vars
+    monkeypatch.delenv("FAKE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("EXISTING_ENV_KEY", "from-env")
+    monkeypatch.setattr(
+        st,
+        "secrets",
+        {
+            "FAKE_SECRET_KEY": "from-secret",
+            "EXISTING_ENV_KEY": "should-not-override",
+            "LOAD_SAMPLE_DATA": True,
+            "env": {"NESTED_FLAG": 42},
+        },
+        raising=False,
+    )
+    sync_secrets_to_env()
+    assert os.environ["FAKE_SECRET_KEY"] == "from-secret"
+    assert os.environ["EXISTING_ENV_KEY"] == "from-env"
+    assert os.environ["LOAD_SAMPLE_DATA"] == "true"
+    assert os.environ["NESTED_FLAG"] == "42"
+
+
+def test_streamlit_start_builtin_api_button(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ui.embedded as emb
+
+    backend = _FakeBackend(online=False)
+    _install_backend(monkeypatch, backend)
+    monkeypatch.delenv("DOC_INTEL_EMBEDDED_API", raising=False)
+
+    def _fake_ensure_embedded():
+        backend.online = True
+        backend.seed_kb("kb-emb", "Embedded KB")
+        return "http://127.0.0.1:18088", None
+
+    monkeypatch.setattr(emb, "ensure_embedded_api", _fake_ensure_embedded)
+
+    at = AppTest.from_file("streamlit_app.py")
+    at.run(timeout=15)
+    assert not at.exception
+    assert any("Cannot connect to Document Intelligence API" in m.value for m in at.markdown)
+
+    start_btn = [b for b in at.main.button if b.label == "Start Built-in API Server"][0]
+    start_btn.click().run(timeout=15)
+    assert not at.exception
+    assert at.session_state["api_base_url"] == "http://127.0.0.1:18088"
+    assert at.session_state["_embedded_api_active"] is True
+    assert any("Embedded KB" in m.value for m in at.markdown)

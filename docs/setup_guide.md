@@ -95,7 +95,29 @@ LOAD_SAMPLE_DATA=false                    # Set true to ingest ./sample_data on 
    ```bash
    streamlit run streamlit_app.py
    ```
-   Point the sidebar **API Base URL** to your running FastAPI server (default `http://localhost:8000`).
+   Point the sidebar **API Base URL** to your running FastAPI server (default `http://localhost:8000`), or run in single-process embedded mode (`DOC_INTEL_EMBEDDED_API=true streamlit run streamlit_app.py`) / click **Start Built-in API Server** in the UI.
+
+---
+
+### Deploying on Streamlit Community Cloud
+
+`streamlit_app.py` supports running both the Streamlit UI and the FastAPI backend inside a single Streamlit Community Cloud container:
+
+1. Connect the repository in Streamlit Community Cloud with main file `streamlit_app.py` (Cloud installs dependencies from `requirements.txt`).
+2. Add your configuration under **App Settings → Secrets**, for example:
+   ```toml
+   OPENAI_API_KEY = "sk-..."
+   # GEMINI_API_KEY = "..."
+   DOC_INTEL_EMBEDDED_API = "true"
+   LOAD_SAMPLE_DATA = "true"
+   ```
+   `streamlit_app.py` automatically bridges `st.secrets` into environment variables before initializing `app.main:app` in a background thread (`127.0.0.1:8000`).
+3. **Persistence note**: Streamlit Cloud's local disk is ephemeral. For persistent knowledge bases across app sleeps/redeploys, uncomment `asyncpg>=0.29.0` in `requirements.txt` and configure a managed PostgreSQL database in Secrets:
+   ```toml
+   DATABASE_URL = "postgresql+asyncpg://user:password@host:5432/dbname"
+   DOC_INTEL_STORAGE_DIR = ""
+   ```
+   Alternatively, deploy FastAPI separately using `Dockerfile` (Render, Railway, Fly.io, Cloud Run) and set `DOC_INTEL_API_URL = "https://your-api-url"` in Secrets.
 
 ---
 

@@ -25,6 +25,11 @@ from ui.components import (
     reset_chat_state,
     stretch_kwargs,
 )
+from ui.embedded import (
+    ensure_embedded_api,
+    should_auto_start_embedded_api,
+    sync_secrets_to_env,
+)
 from ui.styles import escape_html, inject_styles
 from ui.views.agents import render_agents_view
 from ui.views.chat import render_chat_view
@@ -42,8 +47,25 @@ st.set_page_config(
 )
 
 inject_styles()
+sync_secrets_to_env()
 ensure_session_defaults(os.getenv("DOC_INTEL_API_URL", "http://localhost:8000"))
 flush_flash_toast()
+
+embedded_api_error: Optional[str] = None
+want_embedded = (
+    should_auto_start_embedded_api()
+    and not st.session_state.get("_custom_api_url_set")
+) or bool(st.session_state.get("embedded_api_requested"))
+
+if want_embedded:
+    emb_url, emb_err = ensure_embedded_api()
+    if emb_url:
+        st.session_state.api_base_url = emb_url
+        st.session_state._embedded_api_active = True
+        st.session_state.embedded_api_requested = False
+    else:
+        embedded_api_error = emb_err
+        st.session_state.embedded_api_requested = False
 
 base_url: str = st.session_state.api_base_url
 health_ok, health_data, health_err = check_health(base_url)
@@ -123,6 +145,8 @@ with st.sidebar:
         else st.expander("Server Connection", expanded=not health_ok)
     )
     with server_box:
+        if st.session_state.get("_embedded_api_active"):
+            st.caption("Built-in FastAPI server is running in this process.")
         new_url = st.text_input("API Base URL", value=base_url)
         if st.button(
             "Apply & Check",
@@ -131,8 +155,10 @@ with st.sidebar:
             **stretch_kwargs(st.button),
         ):
             cleaned = new_url.strip() or "http://localhost:8000"
+            st.session_state._custom_api_url_set = True
             if cleaned != st.session_state.api_base_url:
                 st.session_state.api_base_url = cleaned
+                st.session_state._embedded_api_active = False
                 st.session_state.selected_kb_id = None
                 st.session_state.selected_agent_id = None
                 reset_chat_state()
@@ -245,7 +271,11 @@ with st.sidebar:
 # Main Workspace Routing
 # ------------------------------------------------------------------
 if not health_ok:
-    render_api_offline_view(base_url, health_err)
+    render_api_offline_view(
+        base_url,
+        health_err,
+        embedded_error=embedded_api_error,
+    )
     st.stop()
 
 current_view = st.session_state.active_view
