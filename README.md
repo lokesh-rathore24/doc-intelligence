@@ -24,7 +24,7 @@ Requires **Python >= 3.9** and an API key for your chosen provider (`OPENAI_API_
 
 ## Installation
 
-Install from PyPI, directly from GitHub, or locally from source with optional extras defined in [pyproject.toml](pyproject.toml):
+Install the library from PyPI or GitHub, or sync this repository locally using [`uv`](https://docs.astral.sh/uv/) (`uv.lock`):
 
 ```bash
 # PyPI (once published)
@@ -33,8 +33,8 @@ pip install doc-intelligence
 # Directly from GitHub
 pip install "git+https://github.com/lokesh-rathore24/doc-intelligence.git"
 
-# Or install locally from this repository
-pip install -e .
+# Local repository development with uv (core + server + ui + docx + dev)
+uv sync --extra all
 ```
 
 Optional feature extras:
@@ -373,10 +373,10 @@ This repository also ships an optional FastAPI REST service and an interactive *
 
 ### FastAPI REST Server
 
-Install with `pip install -e ".[server]"` and start the backend:
+Sync with `uv sync --extra server` (or `uv sync --extra all`) and start the backend:
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 - Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
@@ -387,15 +387,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ### Streamlit Studio (`streamlit_app.py`)
 
-Install with `pip install -e ".[all]"` (or `pip install -r requirements.txt`), then launch either alongside a running FastAPI server or in single-command **embedded API mode**:
+Sync with `uv sync --extra all` (or `pip install -r requirements.txt`), then launch either alongside a running FastAPI server or in single-command **embedded API mode**:
 
 ```bash
 # Separate backend + UI:
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-streamlit run streamlit_app.py
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run streamlit run streamlit_app.py
 
 # Or single-command embedded mode (starts FastAPI in-process):
-DOC_INTEL_EMBEDDED_API=true streamlit run streamlit_app.py
+DOC_INTEL_EMBEDDED_API=true uv run streamlit run streamlit_app.py
 ```
 
 Point the UI to an external backend via the sidebar **Server Connection** panel or `DOC_INTEL_API_URL` (defaults to `http://localhost:8000`). When deploying to **Streamlit Community Cloud**, `streamlit_app.py` automatically syncs `st.secrets` into environment variables and auto-starts the embedded FastAPI backend if `DOC_INTEL_API_URL` is not set (or set `DOC_INTEL_EMBEDDED_API = "true"` in Secrets). For persistent data across Streamlit Cloud restarts, configure an external PostgreSQL `DATABASE_URL`, set `DOC_INTEL_STORAGE_DIR = ""`, and uncomment `asyncpg` in [requirements.txt](requirements.txt).
@@ -440,8 +440,8 @@ The Studio organizes workflows into five dedicated workspaces:
 ## Development, Contributing & Security
 
 ```bash
-pip install -e ".[all]"
-pytest tests/
+uv sync --extra all
+uv run pytest tests/ -v
 ```
 
 The test suite mocks OpenAI/Gemini completions and embeddings deterministically and validates cross-dialect SQLAlchemy DDL offline, so tests run without requiring a live API key or external database server.

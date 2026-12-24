@@ -1,6 +1,8 @@
 # Use Python 3.11 slim image as base
 FROM python:3.11-slim
 
+COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /uvx /bin/
+
 WORKDIR /app
 
 # Install system dependencies for PDF processing and healthchecks
@@ -9,13 +11,17 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml README.md LICENSE requirements.txt ./
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH"
+
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --frozen --no-dev --no-install-project --extra server --extra docx
+
 COPY doc_intelligence/ ./doc_intelligence/
 COPY app/ ./app/
 COPY sample_data/ ./sample_data/
-
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -e ".[server,docx]"
+RUN uv sync --frozen --no-dev --no-editable --extra server --extra docx
 
 RUN mkdir -p /app/data/uploads
 EXPOSE 8000

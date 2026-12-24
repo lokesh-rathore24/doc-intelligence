@@ -9,17 +9,17 @@
 
 ### Installation
 
-Install the package and optional extras defined in [pyproject.toml](../pyproject.toml):
+This repository manages locked dependencies with [`uv`](https://docs.astral.sh/uv/) (`uv.lock`). For local development, server, and UI workflows, sync all optional extras defined in [pyproject.toml](../pyproject.toml):
 
 ```bash
-# Core library only
-pip install -e .
+# Recommended: sync core library + FastAPI server + Streamlit UI + DOCX + dev tools
+uv sync --extra all
 
-# Recommended: library + FastAPI server + Streamlit UI + DOCX + dev tools
-pip install -e ".[all]"
+# Core library only
+uv sync
 ```
 
-Available optional extras:
+Available optional extras (usable with `uv sync --extra <name>` or `pip install "doc-intelligence[<name>]"`):
 - `doc-intelligence[docx]` — `.docx` extraction via `python-docx`
 - `doc-intelligence[postgres]` — PostgreSQL async driver (`asyncpg`)
 - `doc-intelligence[mysql]` — MySQL/MariaDB async driver (`aiomysql`)
@@ -28,7 +28,7 @@ Available optional extras:
 - `doc-intelligence[dev]` — Test & tooling dependencies (`pytest`, `pytest-asyncio`, `httpx`, `pre-commit`)
 - `doc-intelligence[all]` — Core + `server`, `ui`, `docx`, and `dev`
 
-Alternatively, install pinned server/UI/dev dependencies directly via:
+Alternatively, install via `pip` from [requirements.txt](../requirements.txt) (also used for Streamlit Community Cloud):
 
 ```bash
 pip install -r requirements.txt
@@ -86,16 +86,16 @@ LOAD_SAMPLE_DATA=false                    # Set true to ingest ./sample_data on 
 
 1. **Run the FastAPI backend:**
    ```bash
-   uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+   uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
    ```
    - Swagger / OpenAPI UI: `http://localhost:8000/docs`
    - Health check: `http://localhost:8000/health`
 
 2. **Run the Streamlit UI (in a separate terminal):**
    ```bash
-   streamlit run streamlit_app.py
+   uv run streamlit run streamlit_app.py
    ```
-   Point the sidebar **API Base URL** to your running FastAPI server (default `http://localhost:8000`), or run in single-process embedded mode (`DOC_INTEL_EMBEDDED_API=true streamlit run streamlit_app.py`) / click **Start Built-in API Server** in the UI.
+   Point the sidebar **API Base URL** to your running FastAPI server (default `http://localhost:8000`), or run in single-process embedded mode (`DOC_INTEL_EMBEDDED_API=true uv run streamlit run streamlit_app.py`) / click **Start Built-in API Server** in the UI.
 
 ---
 
@@ -138,5 +138,5 @@ The container exposes port `8000`, runs a `/health` check, and forwards provider
 Run the test suite (uses mocked OpenAI/Gemini transports and offline SQLAlchemy DDL checks):
 
 ```bash
-pytest tests/
+uv run pytest tests/ -v
 ```
