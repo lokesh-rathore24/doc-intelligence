@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import requests
@@ -42,10 +43,21 @@ DEFAULT_PROVIDER_MODELS: Dict[str, Dict[str, str]] = {
         "embedding": "gemini-embedding-001",
     },
     "anthropic": {
-        "llm": "claude-3-5-sonnet-latest",
+        "llm": "claude-sonnet-4-20250514",
         "embedding": "text-embedding-3-small",
     },
 }
+
+
+def _auth_headers() -> Dict[str, str]:
+    api_key = ""
+    try:
+        api_key = str(st.session_state.get("api_key") or "").strip()
+    except Exception:
+        api_key = ""
+    if not api_key:
+        api_key = os.getenv("DOC_INTEL_API_KEY", "").strip()
+    return {"X-API-Key": api_key} if api_key else {}
 
 
 def _extract_error_detail(exc: requests.exceptions.RequestException) -> str:
@@ -87,8 +99,13 @@ def api_request(
 ) -> Optional[Any]:
     """Perform an API request and return parsed JSON (or None on error)."""
     url = f"{base_url.rstrip('/')}{path}"
+    headers = dict(_auth_headers())
+    if "headers" in kwargs and kwargs["headers"]:
+        headers.update(kwargs.pop("headers"))
     try:
-        resp = requests.request(method, url, timeout=timeout, **kwargs)
+        resp = requests.request(
+            method, url, timeout=timeout, headers=headers or None, **kwargs
+        )
         resp.raise_for_status()
         if resp.content:
             return resp.json()
@@ -107,7 +124,10 @@ def stream_chat_events(
     """Yield text deltas from SSE stream and store final metadata in session_state."""
     url = f"{base_url.rstrip('/')}{path}"
     st.session_state._last_stream_meta = {}
-    with requests.post(url, json=payload, stream=True, timeout=180) as resp:
+    headers = _auth_headers() or None
+    with requests.post(
+        url, json=payload, stream=True, timeout=180, headers=headers
+    ) as resp:
         try:
             resp.raise_for_status()
         except requests.exceptions.HTTPError as exc:

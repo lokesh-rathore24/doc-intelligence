@@ -40,7 +40,7 @@ class BaseModelProvider(ABC):
         """Run a non-streaming chat completion and return `(content, usage_dict)`."""
 
     @abstractmethod
-    async def chat_stream(
+    def chat_stream(
         self,
         *,
         model: str,
@@ -63,13 +63,10 @@ class BaseModelProvider(ABC):
         Run a tool-capable completion returning a normalized dict:
         `{"content": str, "tool_calls": [{"id": str, "name": str, "arguments": dict}], "usage": dict}`.
         """
-        content, usage = await self.chat_complete(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
+        raise NotImplementedError(
+            f"Provider '{getattr(self, 'provider_name', type(self).__name__)}' "
+            "does not support tool calling"
         )
-        return {"content": content, "tool_calls": [], "usage": usage}
 
     async def describe_images(
         self,

@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import re
+import threading
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -119,7 +120,7 @@ class _HTMLStructureParser(HTMLParser):
         self._heading_buf: List[str] = []
         self._in_pre = False
         self._pre_buf: List[str] = []
-        self._in_table = False
+        self._table_depth = 0
         self._table_rows: List[List[str]] = []
         self._cur_row: List[str] = []
         self._in_cell = False
@@ -162,16 +163,20 @@ class _HTMLStructureParser(HTMLParser):
             self._in_pre = True
             self._pre_buf.clear()
         elif low == "table":
-            self._flush_text()
-            self._in_table = True
-            self._table_rows = []
-        elif self._in_table and low == "tr":
+            if self._table_depth == 0:
+                self._flush_text()
+                self._table_rows = []
+            self._table_depth += 1
+        elif self._table_depth > 0 and low == "tr":
             self._cur_row = []
-        elif self._in_table and low in ("td", "th"):
+        elif self._table_depth > 0 and low in ("td", "th"):
             self._in_cell = True
             self._cell_buf.clear()
         elif low in ("p", "div", "br", "li"):
-            self._text_buf.append("\n")
+            if self._in_cell:
+                self._cell_buf.append(" ")
+            elif self._table_depth == 0:
+                self._text_buf.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         low = tag.lower()
@@ -210,28 +215,41 @@ class _HTMLStructureParser(HTMLParser):
                         block_type="code",
                     )
                 )
-        elif self._in_table and low in ("td", "th") and self._in_cell:
-            self._cur_row.append("".join(self._cell_buf).strip())
+        elif self._table_depth > 0 and low in ("td", "th") and self._in_cell:
+            self._cur_row.append(re.sub(r"\s+", " ", "".join(self._cell_buf)).strip())
             self._in_cell = False
             self._cell_buf.clear()
-        elif self._in_table and low == "tr":
+        elif self._table_depth > 0 and low == "tr":
             if self._cur_row:
                 self._table_rows.append(self._cur_row)
             self._cur_row = []
-        elif low == "table" and self._in_table:
-            self._in_table = False
-            md_table = _format_markdown_table(self._table_rows)
-            self._table_rows = []
-            if md_table:
-                self.blocks.append(
-                    ExtractedBlock(
-                        text=md_table,
-                        section_path=self._current_section(),
-                        block_type="table",
+        elif low == "table" and self._table_depth > 0:
+            self._table_depth -= 1
+            if self._table_depth == 0:
+                if self._in_cell:
+                    self._cur_row.append(
+                        re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()
                     )
-                )
+                    self._in_cell = False
+                    self._cell_buf.clear()
+                if self._cur_row:
+                    self._table_rows.append(self._cur_row)
+                    self._cur_row = []
+                md_table = _format_markdown_table(self._table_rows)
+                self._table_rows = []
+                if md_table:
+                    self.blocks.append(
+                        ExtractedBlock(
+                            text=md_table,
+                            section_path=self._current_section(),
+                            block_type="table",
+                        )
+                    )
         elif low in ("p", "div", "li"):
-            self._text_buf.append("\n")
+            if self._in_cell:
+                self._cell_buf.append(" ")
+            elif self._table_depth == 0:
+                self._text_buf.append("\n")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
@@ -246,6 +264,12 @@ class _HTMLStructureParser(HTMLParser):
             self._text_buf.append(data)
 
     def finalize(self) -> List[ExtractedBlock]:
+        if self._in_heading is not None:
+            self.handle_endtag(f"h{self._in_heading}")
+        if self._in_pre:
+            self.handle_endtag("pre")
+        while self._table_depth > 0:
+            self.handle_endtag("table")
         self._flush_text()
         return self.blocks
 
@@ -270,7 +294,8 @@ def _parse_markdown_blocks(text: str) -> List[ExtractedBlock]:
     heading_stack: List[Tuple[int, str]] = []
     buf: List[str] = []
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     fence_lines: List[str] = []
 
     def _section() -> Optional[str]:
@@ -292,7 +317,9 @@ def _parse_markdown_blocks(text: str) -> List[ExtractedBlock]:
         stripped = line.strip()
         if in_fence:
             fence_lines.append(line)
-            if stripped.startswith(fence_marker):
+            if re.match(
+                rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped
+            ):
                 in_fence = False
                 blocks.append(
                     ExtractedBlock(
@@ -304,10 +331,13 @@ def _parse_markdown_blocks(text: str) -> List[ExtractedBlock]:
                 fence_lines.clear()
             continue
 
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        fence_open = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_open:
             _flush_buf()
             in_fence = True
-            fence_marker = stripped[:3]
+            fence_token = fence_open.group(1)
+            fence_char = fence_token[0]
+            fence_len = len(fence_token)
             fence_lines = [line]
             continue
 
@@ -347,8 +377,11 @@ def _parse_markdown_blocks(text: str) -> List[ExtractedBlock]:
 
 def _extract_csv_document(data: bytes, filename: str) -> ExtractedDocument:
     text = _decode_bytes(data, filename)
-    reader = csv.reader(io.StringIO(text))
-    rows = [row for row in reader if any(c.strip() for c in row)]
+    try:
+        reader = csv.reader(io.StringIO(text))
+        rows = [row for row in reader if any(c.strip() for c in row)]
+    except csv.Error as exc:
+        raise ExtractionError(f"Invalid CSV in '{filename}': {exc}") from exc
     if not rows:
         raise ExtractionError(f"No rows found in CSV '{filename}'")
 
@@ -485,7 +518,13 @@ def _extract_pdf_document(data: bytes, filename: str) -> ExtractedDocument:
                                 boxes,
                             )
                         )
-                        page_text = filtered.extract_text()
+                        try:
+                            page_text = filtered.extract_text()
+                        finally:
+                            if hasattr(filtered, "flush_cache"):
+                                filtered.flush_cache()
+                            if hasattr(filtered, "close"):
+                                filtered.close()
                     else:
                         page_text = page.extract_text()
 
@@ -664,35 +703,63 @@ def _extract_docx_document(data: bytes, filename: str) -> ExtractedDocument:
     return ExtractedDocument(blocks=blocks, full_text=full_text)
 
 
+_RAPID_OCR_LOCK = threading.Lock()
+_RAPID_OCR_ENGINE: Optional[Any] = None
+
+
+def _get_rapid_ocr() -> Any:
+    global _RAPID_OCR_ENGINE
+    if _RAPID_OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        _RAPID_OCR_ENGINE = RapidOCR()
+    return _RAPID_OCR_ENGINE
+
+
+def _render_pdf_page_png(data: bytes, page_num: int, scale: float = 2.0) -> Optional[bytes]:
+    """Render a single 1-indexed PDF page to PNG bytes via pypdfium2 and release resources."""
+    pdf_doc = pdfium.PdfDocument(data)
+    try:
+        if not (1 <= page_num <= len(pdf_doc)):
+            return None
+        page = pdf_doc[page_num - 1]
+        bitmap = None
+        pil_img = None
+        buf = io.BytesIO()
+        try:
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil()
+            pil_img.save(buf, format="PNG")
+            return buf.getvalue()
+        finally:
+            buf.close()
+            if pil_img is not None:
+                pil_img.close()
+            if bitmap is not None and hasattr(bitmap, "close"):
+                bitmap.close()
+            page.close()
+    finally:
+        pdf_doc.close()
+
+
 def _render_pdf_pages_png(
     data: bytes, page_numbers: List[int], scale: float = 2.0
 ) -> List[Tuple[int, bytes]]:
     """Render selected 1-indexed PDF pages to PNG bytes via pypdfium2."""
     rendered: List[Tuple[int, bytes]] = []
-    pdf_doc = pdfium.PdfDocument(data)
-    try:
-        for page_num in page_numbers:
-            if 1 <= page_num <= len(pdf_doc):
-                page = pdf_doc[page_num - 1]
-                try:
-                    pil_img = page.render(scale=scale).to_pil()
-                    buf = io.BytesIO()
-                    pil_img.save(buf, format="PNG")
-                    rendered.append((page_num, buf.getvalue()))
-                finally:
-                    page.close()
-    finally:
-        pdf_doc.close()
+    for page_num in page_numbers:
+        png = _render_pdf_page_png(data, page_num, scale=scale)
+        if png is not None:
+            rendered.append((page_num, png))
     return rendered
 
 
 def _ocr_image_bytes(image_bytes: bytes) -> str:
     """Run optional local OCR (rapidocr_onnxruntime or pytesseract) on image bytes."""
     try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-        engine = RapidOCR()
-        result, _ = engine(image_bytes)
+        with _RAPID_OCR_LOCK:
+            engine = _get_rapid_ocr()
+            result, _ = engine(image_bytes)
         if result:
             return "\n".join(str(item[1]) for item in result if len(item) > 1).strip()
     except ImportError:
@@ -704,8 +771,8 @@ def _ocr_image_bytes(image_bytes: bytes) -> str:
         import pytesseract  # type: ignore
         from PIL import Image  # type: ignore
 
-        img = Image.open(io.BytesIO(image_bytes))
-        return pytesseract.image_to_string(img).strip()
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            return pytesseract.image_to_string(img).strip()
     except ImportError:
         pass
     except Exception as exc:
@@ -848,28 +915,31 @@ class DocumentExtractor:
         import asyncio
 
         ext = Path(filename).suffix.lower()
-        doc = await asyncio.to_thread(self.extract_document_bytes, data, filename)
+        need_ocr = ocr_strategy in ("auto", "always")
+        need_vision = bool(
+            vision_extraction
+            and vision_provider is not None
+            and getattr(vision_provider, "supports_vision", False)
+            and vision_model
+        )
 
-        target_pages = list(doc.empty_pages)
-        if ext == ".pdf" and ocr_strategy == "always" and not target_pages:
-            total_pages = int(doc.metadata.get("page_count") or 0)
-            target_pages = list(range(1, total_pages + 1))
-
-        if ext in IMAGE_EXTENSIONS and not doc.full_text.strip():
+        if ext in IMAGE_EXTENSIONS:
+            if ext not in self._extractors:
+                raise UnsupportedFileError(f"Unsupported image extension '{ext}'")
+            doc = ExtractedDocument(
+                blocks=[],
+                full_text="",
+                metadata={"is_image": True},
+                empty_pages=[1],
+            )
             mime = _IMAGE_MIME_TYPES.get(ext, "image/png")
-            if ocr_strategy in ("auto", "always"):
+            if need_ocr:
                 ocr_txt = await asyncio.to_thread(_ocr_image_bytes, data)
                 if ocr_txt:
                     doc.blocks.append(
                         ExtractedBlock(text=ocr_txt, page_number=1, block_type="image")
                     )
-            if (
-                not doc.blocks
-                and vision_extraction
-                and vision_provider is not None
-                and getattr(vision_provider, "supports_vision", False)
-                and vision_model
-            ):
+            if not doc.blocks and need_vision:
                 vis_txt, _ = await vision_provider.describe_images(
                     model=vision_model,
                     prompt=(
@@ -884,41 +954,53 @@ class DocumentExtractor:
                             text=vis_txt.strip(), page_number=1, block_type="image"
                         )
                     )
-        elif ext == ".pdf" and target_pages:
-            rendered_pages = await asyncio.to_thread(
-                _render_pdf_pages_png, data, target_pages
-            )
-            for page_num, png_bytes in rendered_pages:
-                extracted_page_text = ""
-                if ocr_strategy in ("auto", "always"):
-                    extracted_page_text = await asyncio.to_thread(
-                        _ocr_image_bytes, png_bytes
-                    )
-                if (
-                    not extracted_page_text
-                    and vision_extraction
-                    and vision_provider is not None
-                    and getattr(vision_provider, "supports_vision", False)
-                    and vision_model
-                ):
-                    vis_txt, _ = await vision_provider.describe_images(
-                        model=vision_model,
-                        prompt=(
-                            f"Transcribe all text and Markdown tables on page {page_num} of '{filename}'. "
-                            "Be exact and preserve numbers, headings, and lists."
-                        ),
-                        images=[(png_bytes, "image/png")],
-                    )
-                    extracted_page_text = vis_txt.strip()
+        else:
+            doc = await asyncio.to_thread(self.extract_document_bytes, data, filename)
 
-                if extracted_page_text:
-                    doc.blocks.append(
-                        ExtractedBlock(
-                            text=extracted_page_text,
-                            page_number=page_num,
-                            block_type="image",
-                        )
+        if ext == ".pdf":
+            if ocr_strategy == "always":
+                total_pages = int(doc.metadata.get("page_count") or 0)
+                target_pages = list(range(1, total_pages + 1))
+            elif ocr_strategy == "auto" or need_vision:
+                target_pages = list(doc.empty_pages)
+            else:
+                target_pages = []
+
+            if target_pages and (need_ocr or need_vision):
+                if ocr_strategy == "always":
+                    target_set = set(target_pages)
+                    doc.blocks = [b for b in doc.blocks if b.page_number not in target_set]
+
+                for page_num in target_pages:
+                    png_bytes = await asyncio.to_thread(
+                        _render_pdf_page_png, data, page_num
                     )
+                    if not png_bytes:
+                        continue
+                    extracted_page_text = ""
+                    if need_ocr:
+                        extracted_page_text = await asyncio.to_thread(
+                            _ocr_image_bytes, png_bytes
+                        )
+                    if not extracted_page_text and need_vision:
+                        vis_txt, _ = await vision_provider.describe_images(
+                            model=vision_model,
+                            prompt=(
+                                f"Transcribe all text and Markdown tables on page {page_num} of '{filename}'. "
+                                "Be exact and preserve numbers, headings, and lists."
+                            ),
+                            images=[(png_bytes, "image/png")],
+                        )
+                        extracted_page_text = vis_txt.strip()
+
+                    if extracted_page_text:
+                        doc.blocks.append(
+                            ExtractedBlock(
+                                text=extracted_page_text,
+                                page_number=page_num,
+                                block_type="image",
+                            )
+                        )
 
         doc.blocks.sort(key=lambda b: (b.page_number or 0))
         doc.full_text = "\n\n".join(b.text for b in doc.blocks if b.text.strip()).strip()

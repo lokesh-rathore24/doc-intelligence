@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Type, TypeVar
 
 from pydantic import BaseModel
 
-from doc_intelligence.exceptions import ExtractionError
+from doc_intelligence.exceptions import ExtractionError, ProviderError
 from doc_intelligence.providers.base import BaseModelProvider
 
 logger = logging.getLogger(__name__)
@@ -19,10 +19,10 @@ T = TypeVar("T", bound=BaseModel)
 
 def _strip_json_fences(raw: str) -> str:
     cleaned = raw.strip()
-    if "```" in cleaned:
-        cleaned = re.sub(r"^```(?:json)?\s*\n?", "", cleaned)
-        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
-    return cleaned.strip()
+    m = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", cleaned)
+    if m:
+        return m.group(1).strip()
+    return cleaned
 
 
 def _merge_extracted_dicts(base: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
@@ -33,11 +33,13 @@ def _merge_extracted_dicts(base: Dict[str, Any], incoming: Dict[str, Any]) -> Di
             continue
         existing = merged.get(k)
         if existing is None:
-            merged[k] = v
+            merged[k] = list(v) if isinstance(v, list) else v
         elif isinstance(existing, list) and isinstance(v, list):
+            new_list = list(existing)
             for item in v:
-                if item not in existing:
-                    existing.append(item)
+                if item not in new_list:
+                    new_list.append(item)
+            merged[k] = new_list
         elif isinstance(existing, dict) and isinstance(v, dict):
             merged[k] = _merge_extracted_dicts(existing, v)
         elif isinstance(existing, str) and not existing.strip() and isinstance(v, str):
@@ -48,31 +50,43 @@ def _merge_extracted_dicts(base: Dict[str, Any], incoming: Dict[str, Any]) -> Di
 class StructuredExtractor:
     """Extracts typed Pydantic schemas and document summaries from text."""
 
-    def __init__(self, *, window_chars: int = 16000) -> None:
+    def __init__(self, *, window_chars: int = 16000, window_overlap: int = 400) -> None:
+        if window_chars < 1:
+            raise ValueError("window_chars must be >= 1")
+        if window_overlap < 0 or window_overlap >= window_chars:
+            raise ValueError("window_overlap must be >= 0 and < window_chars")
         self.window_chars = window_chars
+        self.window_overlap = window_overlap
 
-    async def extract(
+    async def extract_raw_schema(
         self,
         *,
         text: str,
-        schema: Type[T],
+        json_schema: Dict[str, Any],
         provider: BaseModelProvider,
         model: str,
         instructions: Optional[str] = None,
         temperature: float = 0.1,
-    ) -> T:
-        """Extract a validated Pydantic model instance from document text."""
+    ) -> Dict[str, Any]:
+        """Extract merged raw dict matching a JSON schema from document text."""
         if not text or not text.strip():
             raise ExtractionError("Cannot extract structured data from empty text")
 
-        json_schema = schema.model_json_schema()
-        windows = [
-            text[i : i + self.window_chars]
-            for i in range(0, len(text), self.window_chars)
-        ]
+        step = max(1, self.window_chars - self.window_overlap)
+        windows: List[str] = []
+        pos = 0
+        while pos < len(text):
+            windows.append(text[pos : pos + self.window_chars])
+            if pos + self.window_chars >= len(text):
+                break
+            pos += step
 
         merged_data: Dict[str, Any] = {}
-        extra_note = f"\nAdditional instructions: {instructions.strip()}" if instructions else ""
+        extra_note = (
+            f"\nAdditional instructions: {instructions.strip()}"
+            if instructions
+            else ""
+        )
 
         for idx, window in enumerate(windows):
             prompt = (
@@ -98,17 +112,40 @@ class StructuredExtractor:
             try:
                 parsed = json.loads(_strip_json_fences(raw_reply))
             except json.JSONDecodeError as exc:
-                raise ExtractionError(
+                raise ProviderError(
                     f"Model returned invalid JSON during structured extraction: {exc}"
                 ) from exc
             if not isinstance(parsed, dict):
-                raise ExtractionError(
+                raise ProviderError(
                     f"Structured extraction expected JSON object, got {type(parsed).__name__}"
                 )
             merged_data = (
-                parsed if not merged_data else _merge_extracted_dicts(merged_data, parsed)
+                parsed
+                if not merged_data
+                else _merge_extracted_dicts(merged_data, parsed)
             )
 
+        return merged_data
+
+    async def extract(
+        self,
+        *,
+        text: str,
+        schema: Type[T],
+        provider: BaseModelProvider,
+        model: str,
+        instructions: Optional[str] = None,
+        temperature: float = 0.1,
+    ) -> T:
+        """Extract a validated Pydantic model instance from document text."""
+        merged_data = await self.extract_raw_schema(
+            text=text,
+            json_schema=schema.model_json_schema(),
+            provider=provider,
+            model=model,
+            instructions=instructions,
+            temperature=temperature,
+        )
         try:
             return schema.model_validate(merged_data)
         except Exception as exc:
@@ -126,6 +163,10 @@ class StructuredExtractor:
         temperature: float = 0.2,
     ) -> Dict[str, Any]:
         """Generate a concise summary, document_type, language, and key_topics dict."""
+        if not text or not text.strip():
+            raise ExtractionError(
+                f"Cannot summarize empty document content for '{filename}'"
+            )
         excerpt = text[: self.window_chars]
         prompt = (
             f"Analyze the document '{filename}' and return ONLY valid JSON with keys:\n"
@@ -156,13 +197,17 @@ class StructuredExtractor:
                 f"Failed to parse document enrichment JSON for '{filename}': {exc}"
             ) from exc
 
+        raw_topics = data.get("key_topics") or []
+        if isinstance(raw_topics, str):
+            topics = [t.strip() for t in re.split(r"[,;\n]+", raw_topics) if t.strip()]
+        elif isinstance(raw_topics, list):
+            topics = [str(t).strip() for t in raw_topics if str(t).strip()]
+        else:
+            topics = []
+
         return {
             "summary": str(data.get("summary") or "").strip(),
             "document_type": str(data.get("document_type") or "unknown").strip(),
             "language": str(data.get("language") or "en").strip(),
-            "key_topics": [
-                str(t).strip()
-                for t in (data.get("key_topics") or [])
-                if str(t).strip()
-            ],
+            "key_topics": topics,
         }

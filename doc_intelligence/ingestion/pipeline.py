@@ -81,14 +81,18 @@ class IngestionPipeline:
         content_hash = hashlib.sha256(data).hexdigest()
         if deduplicate:
             existing = await self.doc_repo.find_by_hash(
-                session, knowledge_base_id, content_hash
+                session,
+                knowledge_base_id,
+                content_hash,
+                statuses=("ready", "pending", "processing"),
             )
             if existing is not None:
                 logger.info(
-                    "Deduplicated upload '%s' in kb=%s (existing doc=%s)",
+                    "Deduplicated upload '%s' in kb=%s (existing doc=%s, status=%s)",
                     filename,
                     knowledge_base_id,
                     existing.id,
+                    existing.status,
                 )
                 return existing, True
 
@@ -114,21 +118,9 @@ class IngestionPipeline:
                 metadata=metadata,
             )
         except Exception:
-            self.file_storage.delete_file(stored_path)
+            await asyncio.to_thread(self.file_storage.delete_file, stored_path)
             raise
         return doc, False
-
-    def _extract_document_text(
-        self, doc: Document, data: Optional[bytes]
-    ) -> str:
-        """Extract text from provided bytes or stored file path without retaining raw bytes."""
-        if data is not None:
-            return self.extractor.extract_bytes(data, doc.filename)
-        if not doc.file_path or doc.file_path.startswith("memory://"):
-            raise ValidationError(
-                f"No buffered or stored file bytes available for '{doc.filename}'"
-            )
-        return self.extractor.extract_file(Path(doc.file_path))
 
     async def process_document_bytes(
         self,
@@ -213,12 +205,25 @@ class IngestionPipeline:
                 api_key=self.config.resolve_api_key(),
                 base_url=self.config.openai_base_url,
             )
-            chunks_data = await chunker.chunk_document(
-                text,
-                metadata=base_meta,
-                strategy=chunking_strategy,
-                blocks=extracted.blocks,
-            )
+            chosen_strat = chunking_strategy or kb.chunking_strategy
+            if chosen_strat == "llm":
+                chunks_data = await chunker.chunk_document(
+                    text,
+                    metadata=base_meta,
+                    strategy=chosen_strat,
+                    blocks=extracted.blocks,
+                )
+            else:
+                chunks_data = await asyncio.to_thread(
+                    lambda: asyncio.run(
+                        chunker.chunk_document(
+                            text,
+                            metadata=base_meta,
+                            strategy=chosen_strat,
+                            blocks=extracted.blocks,
+                        )
+                    )
+                )
             if not chunks_data:
                 raise ValidationError(f"No chunks produced for '{doc.filename}'")
 
@@ -287,9 +292,14 @@ class IngestionPipeline:
             return len(chunk_rows)
 
         except Exception as exc:
+            self.vector_store.invalidate_kb(kb.id)
             doc.status = "failed"
             doc.error_message = str(exc)
-            await session.flush()
+            if session.in_transaction():
+                try:
+                    await session.flush()
+                except Exception:
+                    pass
             await emit_callback(
                 self.callback_handler,
                 "on_ingestion_end",

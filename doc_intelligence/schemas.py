@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from doc_intelligence.utils import utc_now
 
@@ -17,6 +17,15 @@ def _normalize_optional_provider(value: Optional[str]) -> Optional[str]:
     if not cleaned:
         raise ValueError("Provider name cannot be empty")
     return cleaned
+
+
+def _require_non_blank(value: Optional[str], field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} cannot be blank")
+    return stripped
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -35,10 +44,29 @@ class KnowledgeBaseCreate(BaseModel):
     chunking_strategy: Optional[Literal["recursive", "llm"]] = None
     metadata: Optional[Dict[str, Any]] = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _require_non_blank(v, "name") or ""
+
     @field_validator("embedding_provider", "llm_provider")
     @classmethod
     def _validate_providers(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_optional_provider(v)
+
+    @model_validator(mode="after")
+    def _validate_kb_constraints(self) -> "KnowledgeBaseCreate":
+        if self.embedding_provider == "anthropic":
+            raise ValueError(
+                "Anthropic does not support embeddings; choose 'openai', 'gemini', or a custom embedding provider"
+            )
+        if (
+            self.chunk_size is not None
+            and self.chunk_overlap is not None
+            and self.chunk_overlap >= self.chunk_size
+        ):
+            raise ValueError("chunk_overlap must be less than chunk_size")
+        return self
 
 
 class KnowledgeBaseUpdate(BaseModel):
@@ -55,10 +83,25 @@ class KnowledgeBaseUpdate(BaseModel):
     chunking_strategy: Optional[Literal["recursive", "llm"]] = None
     metadata: Optional[Dict[str, Any]] = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: Optional[str]) -> Optional[str]:
+        return _require_non_blank(v, "name")
+
     @field_validator("llm_provider")
     @classmethod
     def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_optional_provider(v)
+
+    @model_validator(mode="after")
+    def _validate_chunk_sizes(self) -> "KnowledgeBaseUpdate":
+        if (
+            self.chunk_size is not None
+            and self.chunk_overlap is not None
+            and self.chunk_overlap >= self.chunk_size
+        ):
+            raise ValueError("chunk_overlap must be less than chunk_size")
+        return self
 
 
 class KnowledgeBaseInfo(BaseModel):
@@ -107,6 +150,16 @@ class AgentCreate(BaseModel):
     default_filters: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _require_non_blank(v, "name") or ""
+
+    @field_validator("system_prompt")
+    @classmethod
+    def _validate_prompt(cls, v: str) -> str:
+        return _require_non_blank(v, "system_prompt") or ""
+
     @field_validator("llm_provider")
     @classmethod
     def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
@@ -143,6 +196,16 @@ class AgentUpdate(BaseModel):
     default_filters: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: Optional[str]) -> Optional[str]:
+        return _require_non_blank(v, "name")
+
+    @field_validator("system_prompt")
+    @classmethod
+    def _validate_prompt(cls, v: Optional[str]) -> Optional[str]:
+        return _require_non_blank(v, "system_prompt")
+
     @field_validator("llm_provider")
     @classmethod
     def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
@@ -152,9 +215,13 @@ class AgentUpdate(BaseModel):
         """Return updated KB IDs if either knowledge_base_id or knowledge_base_ids was provided."""
         if self.knowledge_base_id is None and self.knowledge_base_ids is None:
             return None
+        if self.knowledge_base_id is not None and not self.knowledge_base_id.strip():
+            raise ValueError(
+                "knowledge_base_id cannot be blank; pass None or knowledge_base_ids=[] to clear"
+            )
         combined: List[str] = []
         if self.knowledge_base_id:
-            combined.append(self.knowledge_base_id)
+            combined.append(self.knowledge_base_id.strip())
         if self.knowledge_base_ids:
             for kb_id in self.knowledge_base_ids:
                 if kb_id and kb_id not in combined:
@@ -252,7 +319,9 @@ class SearchResponse(BaseModel):
 class ChatMessage(BaseModel):
     """Single message in a chat conversation."""
 
-    role: str = Field(..., description="Sender role ('user', 'assistant', or 'system')")
+    role: Literal["user", "assistant", "system"] = Field(
+        ..., description="Sender role ('user', 'assistant', or 'system')"
+    )
     content: str = Field(..., description="Message text")
 
 
@@ -279,7 +348,7 @@ class ChatRequest(BaseModel):
     agent_id: Optional[str] = None
     use_knowledge_base: bool = True
     stream: bool = False
-    limit: int = Field(default=10, gt=0, le=50)
+    limit: int = Field(default=10, gt=0, le=100)
     min_score: float = Field(default=0.3, ge=0.0, le=1.0)
     max_per_document: Optional[int] = Field(default=3, ge=1)
     filters: Optional[Dict[str, Any]] = None
@@ -407,7 +476,7 @@ class DocumentSummaryResponse(BaseModel):
 class StructuredExtractRequest(BaseModel):
     """Dynamic JSON-schema structured extraction request for REST API."""
 
-    json_schema: Dict[str, Any]
+    json_schema: Dict[str, Any] = Field(..., min_length=1)
     document_id: Optional[str] = None
     knowledge_base_id: Optional[str] = None
     text: Optional[str] = None
@@ -420,6 +489,14 @@ class StructuredExtractRequest(BaseModel):
     @classmethod
     def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
         return _normalize_optional_provider(v)
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "StructuredExtractRequest":
+        has_doc = bool(self.document_id and self.document_id.strip())
+        has_text = bool(self.text and self.text.strip())
+        if not has_doc and not has_text:
+            raise ValueError("Either 'document_id' or non-empty 'text' must be provided")
+        return self
 
 
 class ConversationDetail(BaseModel):

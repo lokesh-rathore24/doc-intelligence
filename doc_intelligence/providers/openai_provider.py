@@ -6,9 +6,18 @@ import asyncio
 import base64
 import json
 import logging
+import random
+import re
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
-from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    RateLimitError,
+)
 
 from doc_intelligence.exceptions import ConfigurationError, ProviderError
 from doc_intelligence.providers.base import BaseModelProvider
@@ -45,6 +54,8 @@ class OpenAIProvider(BaseModelProvider):
         self._base_url = base_url
         self._client = client
         self._owns_client = client is None
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self.max_retries = max_retries
         self.include_stream_usage = include_stream_usage
 
@@ -57,11 +68,20 @@ class OpenAIProvider(BaseModelProvider):
                 raise ConfigurationError(
                     "OPENAI_API_KEY is required when using provider='openai'"
                 )
-            kwargs: Dict[str, Any] = {"api_key": resolved_key}
+            kwargs: Dict[str, Any] = {"api_key": resolved_key, "max_retries": 0}
             if self._base_url:
                 kwargs["base_url"] = self._base_url
             self._client = AsyncOpenAI(**kwargs)
         return self._client
+
+    def _is_official_openai_endpoint(self) -> bool:
+        if self._base_url is not None:
+            return "api.openai.com" in self._base_url.lower()
+        if self._client is not None:
+            client_base = str(getattr(self._client, "base_url", "") or "").lower()
+            if client_base and "api.openai.com" not in client_base:
+                return False
+        return True
 
     def _build_chat_kwargs(
         self,
@@ -86,10 +106,12 @@ class OpenAIProvider(BaseModelProvider):
                 kwargs["max_tokens"] = max_tokens
 
         if response_schema is not None:
+            raw_title = str(response_schema.get("title") or "structured_output")
+            schema_name = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_title)[:64] or "structured_output"
             kwargs["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": response_schema.get("title", "structured_output"),
+                    "name": schema_name,
                     "schema": response_schema,
                     "strict": False,
                 },
@@ -105,7 +127,7 @@ class OpenAIProvider(BaseModelProvider):
             should_include_usage = (
                 self.include_stream_usage
                 if self.include_stream_usage is not None
-                else (self._base_url is None)
+                else self._is_official_openai_endpoint()
             )
             if should_include_usage:
                 kwargs["stream_options"] = {"include_usage": True}
@@ -128,17 +150,21 @@ class OpenAIProvider(BaseModelProvider):
             try:
                 response = await client.embeddings.create(**req_kwargs)
                 by_index = {item.index: item.embedding for item in response.data}
+                if len(by_index) != len(texts) or any(i not in by_index for i in range(len(texts))):
+                    raise ProviderError(
+                        f"OpenAI returned {len(by_index)} embeddings for {len(texts)} inputs"
+                    )
                 logger.debug(
                     "OpenAI generated %d embedding(s) with model=%s",
                     len(texts),
                     model,
                 )
                 return [by_index[i] for i in range(len(texts))]
-            except (RateLimitError, APIConnectionError, APITimeoutError) as exc:
+            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
                 if attempt < self.max_retries - 1:
-                    wait_seconds = 2**attempt
+                    wait_seconds = (2**attempt) + random.uniform(0.0, 0.25)
                     logger.warning(
-                        "OpenAI embedding transient error (%s), retrying in %ds...",
+                        "OpenAI embedding transient error (%s), retrying in %.2fs...",
                         exc,
                         wait_seconds,
                     )
@@ -173,6 +199,8 @@ class OpenAIProvider(BaseModelProvider):
         for attempt in range(self.max_retries):
             try:
                 response = await client.chat.completions.create(**kwargs)
+                if not response.choices:
+                    raise ProviderError("OpenAI chat response contained no choices")
                 content = response.choices[0].message.content or ""
                 usage: Dict[str, int] = {}
                 if getattr(response, "usage", None) is not None:
@@ -182,11 +210,11 @@ class OpenAIProvider(BaseModelProvider):
                         "total_tokens": response.usage.total_tokens,
                     }
                 return content, usage
-            except (RateLimitError, APIConnectionError, APITimeoutError) as exc:
+            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
                 if attempt < self.max_retries - 1:
-                    wait_seconds = 2**attempt
+                    wait_seconds = (2**attempt) + random.uniform(0.0, 0.25)
                     logger.warning(
-                        "OpenAI chat transient error (model=%s, %s), retrying in %ds...",
+                        "OpenAI chat transient error (model=%s, %s), retrying in %.2fs...",
                         model,
                         exc,
                         wait_seconds,
@@ -224,21 +252,32 @@ class OpenAIProvider(BaseModelProvider):
         for attempt in range(self.max_retries):
             try:
                 response = await client.chat.completions.create(**kwargs)
+                if not response.choices:
+                    raise ProviderError("OpenAI tool response contained no choices")
                 msg = response.choices[0].message
                 raw_calls = getattr(msg, "tool_calls", None) or []
                 parsed_calls: List[Dict[str, Any]] = []
                 for tc in raw_calls:
                     fn = getattr(tc, "function", None)
                     raw_args = getattr(fn, "arguments", "{}") if fn else "{}"
-                    try:
-                        args_obj = json.loads(raw_args) if raw_args else {}
-                    except json.JSONDecodeError:
-                        args_obj = {}
+                    if isinstance(raw_args, dict):
+                        args_obj = raw_args
+                    else:
+                        try:
+                            args_obj = json.loads(raw_args) if raw_args else {}
+                        except json.JSONDecodeError as exc:
+                            raise ProviderError(
+                                f"Malformed tool call JSON from model: {exc}"
+                            ) from exc
+                        if not isinstance(args_obj, dict):
+                            raise ProviderError(
+                                "Tool call arguments must decode to a JSON object"
+                            )
                     parsed_calls.append(
                         {
                             "id": getattr(tc, "id", ""),
                             "name": getattr(fn, "name", "") if fn else "",
-                            "arguments": args_obj if isinstance(args_obj, dict) else {},
+                            "arguments": args_obj,
                         }
                     )
                 usage: Dict[str, int] = {}
@@ -253,9 +292,9 @@ class OpenAIProvider(BaseModelProvider):
                     "tool_calls": parsed_calls,
                     "usage": usage,
                 }
-            except (RateLimitError, APIConnectionError, APITimeoutError) as exc:
+            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
                 if attempt < self.max_retries - 1:
-                    await asyncio.sleep(2**attempt)
+                    await asyncio.sleep((2**attempt) + random.uniform(0.0, 0.25))
                 else:
                     raise ProviderError(f"OpenAI tool call failed: {exc}") from exc
             except APIError as exc:
@@ -309,11 +348,11 @@ class OpenAIProvider(BaseModelProvider):
             try:
                 stream = await client.chat.completions.create(**kwargs)
                 break
-            except (RateLimitError, APIConnectionError, APITimeoutError) as exc:
+            except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
                 if attempt < self.max_retries - 1:
-                    wait_seconds = 2**attempt
+                    wait_seconds = (2**attempt) + random.uniform(0.0, 0.25)
                     logger.warning(
-                        "OpenAI stream connect error (%s), retrying in %ds...",
+                        "OpenAI stream connect error (%s), retrying in %.2fs...",
                         exc,
                         wait_seconds,
                     )
@@ -336,11 +375,22 @@ class OpenAIProvider(BaseModelProvider):
                     }
                 delta = ""
                 if chunk.choices:
-                    delta = chunk.choices[0].delta.content or ""
+                    delta_obj = getattr(chunk.choices[0], "delta", None)
+                    if delta_obj is not None:
+                        delta = getattr(delta_obj, "content", None) or ""
                 if delta or usage is not None:
                     yield delta, usage
         except APIError as exc:
             raise ProviderError(f"OpenAI streaming API error: {exc}") from exc
+        finally:
+            if stream is not None:
+                close_fn = getattr(stream, "close", None) or getattr(
+                    stream, "aclose", None
+                )
+                if callable(close_fn):
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
 
     async def close(self) -> None:
         if self._owns_client and self._client is not None:
@@ -349,3 +399,4 @@ class OpenAIProvider(BaseModelProvider):
                 res = close_fn()
                 if asyncio.iscoroutine(res):
                     await res
+            self._client = None

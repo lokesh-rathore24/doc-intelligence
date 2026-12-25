@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class EvalCase(BaseModel):
@@ -124,9 +127,9 @@ class RAGEvaluator:
                 else:
                     relevances.append(0)
 
-            recall = (len(seen_hits) / len(targets)) if targets else 1.0
-            mrr = (1.0 / first_hit_rank) if first_hit_rank is not None else (1.0 if not targets else 0.0)
-            ndcg = _compute_ndcg(relevances, len(targets)) if targets else 1.0
+            recall = (len(seen_hits) / len(targets)) if targets else 0.0
+            mrr = (1.0 / first_hit_rank) if first_hit_rank is not None else 0.0
+            ndcg = _compute_ndcg(relevances, len(targets)) if targets else 0.0
 
             answer_text: Optional[str] = None
             faith_score: Optional[float] = None
@@ -137,34 +140,57 @@ class RAGEvaluator:
                     limit=limit,
                     min_score=min_score,
                     search_mode=search_mode,
-                )
-                answer_text = chat_res.message.content
-                kb = await client.get_knowledge_base(kb_id)
-                pname, mname = client.providers.resolve_llm(
-                    provider=kb.llm_provider, model=kb.llm_model
-                )
-                backend = client.providers.get(pname)
-                ctx_text = "\n\n".join(c.text for c in search_res.results)
-                judge_prompt = (
-                    "Evaluate if the answer is strictly grounded in the provided context.\n"
-                    'Return ONLY JSON: {"score": <0.0 to 1.0>}\n\n'
-                    f"Context:\n{ctx_text[:6000]}\n\nQuestion: {case.query}\nAnswer: {answer_text}"
+                    max_per_document=None,
                 )
                 try:
-                    raw, _ = await backend.chat_complete(
-                        model=mname,
-                        messages=[
-                            {"role": "system", "content": "You are a strict RAG faithfulness judge. Output JSON only."},
-                            {"role": "user", "content": judge_prompt},
-                        ],
-                        temperature=0.0,
-                        json_mode=True,
+                    answer_text = chat_res.message.content
+                    kb = await client.get_knowledge_base(kb_id)
+                    pname, mname = client.providers.resolve_llm(
+                        provider=kb.llm_provider, model=kb.llm_model
                     )
-                    cleaned = re.sub(r"^```(?:json)?\s*\n?|\n?```\s*$", "", raw.strip())
-                    faith_score = max(0.0, min(1.0, float(json.loads(cleaned)["score"])))
-                    faith_scores.append(faith_score)
-                except Exception:
-                    faith_score = None
+                    backend = client.providers.get(pname)
+                    if chat_res.sources:
+                        src_lookup = {c.chunk_id: c.text for c in search_res.results if c.chunk_id}
+                        ctx_parts = [
+                            src_lookup.get(s.chunk_id or "", s.text_preview)
+                            for s in chat_res.sources
+                        ]
+                        ctx_text = "\n\n".join(p for p in ctx_parts if p)
+                    else:
+                        ctx_text = "\n\n".join(c.text for c in search_res.results)
+
+                    judge_prompt = (
+                        "Evaluate if the answer is strictly grounded in the provided context.\n"
+                        'Return ONLY JSON: {"score": <0.0 to 1.0>}\n\n'
+                        f"Context:\n{ctx_text[:24000]}\n\nQuestion: {case.query}\nAnswer: {answer_text}"
+                    )
+                    try:
+                        raw, _ = await backend.chat_complete(
+                            model=mname,
+                            messages=[
+                                {"role": "system", "content": "You are a strict RAG faithfulness judge. Output JSON only."},
+                                {"role": "user", "content": judge_prompt},
+                            ],
+                            temperature=0.0,
+                            json_mode=True,
+                        )
+                        cleaned = re.sub(r"^```(?:json)?\s*\n?|\n?```\s*$", "", raw.strip())
+                        parsed_score = float(json.loads(cleaned)["score"])
+                        if math.isfinite(parsed_score):
+                            faith_score = max(0.0, min(1.0, parsed_score))
+                            faith_scores.append(faith_score)
+                    except Exception as exc:
+                        logger.warning(
+                            "Evaluation faithfulness judge failed for query '%s': %s",
+                            case.query[:80],
+                            exc,
+                        )
+                        faith_score = None
+                finally:
+                    try:
+                        await client.delete_conversation(chat_res.conversation_id, kb_id=kb_id)
+                    except Exception:
+                        pass
 
             results.append(
                 EvalCaseResult(

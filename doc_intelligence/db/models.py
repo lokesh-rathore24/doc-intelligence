@@ -19,9 +19,13 @@ from sqlalchemy import (
     String,
     Text,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
+
+# Preserve microsecond precision on MySQL/MariaDB so intra-second ordering stays deterministic
+_UTC_DATETIME = DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")
 
 
 class KnowledgeBase(Base):
@@ -44,9 +48,9 @@ class KnowledgeBase(Base):
     min_chunk_size = Column(Integer, nullable=False, default=200)
     chunking_strategy = Column(String(32), nullable=False, default="recursive")
     meta_data = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
     updated_at = Column(
-        DateTime, default=utc_now, onupdate=utc_now, nullable=False
+        _UTC_DATETIME, default=utc_now, onupdate=utc_now, nullable=False
     )
 
     documents = relationship(
@@ -86,9 +90,9 @@ class Agent(Base):
     max_per_document = Column(Integer, nullable=True, default=3)
     default_filters = Column(JSON, nullable=True)
     meta_data = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
     updated_at = Column(
-        DateTime, default=utc_now, onupdate=utc_now, nullable=False
+        _UTC_DATETIME, default=utc_now, onupdate=utc_now, nullable=False
     )
 
     knowledge_base_links = relationship(
@@ -123,7 +127,7 @@ class AgentKnowledgeBase(Base):
         primary_key=True,
         index=True,
     )
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
 
     agent = relationship("Agent", back_populates="knowledge_base_links")
     knowledge_base = relationship("KnowledgeBase", back_populates="agent_links")
@@ -151,7 +155,7 @@ class Document(Base):
     content_hash = Column(String(64), nullable=True, index=True)
     status = Column(String(32), nullable=False, default="ready")
     error_message = Column(Text, nullable=True)
-    uploaded_at = Column(DateTime, default=utc_now, nullable=False)
+    uploaded_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
     meta_data = Column(JSON, nullable=True)
 
     knowledge_base = relationship("KnowledgeBase", back_populates="documents")
@@ -189,7 +193,7 @@ class Chunk(Base):
     text = Column(Text, nullable=False)
     chunk_index = Column(Integer, nullable=False)
     meta_data = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
 
     document = relationship("Document", back_populates="chunks")
     embedding = relationship(
@@ -220,7 +224,7 @@ class Embedding(Base):
     )
     embedding_vector = Column(LargeBinary(length=16777215), nullable=False)
     model_name = Column(String(128), nullable=False)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
 
     chunk = relationship("Chunk", back_populates="embedding")
 
@@ -247,9 +251,9 @@ class Conversation(Base):
         index=True,
     )
     title = Column(String(255), nullable=True)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
     updated_at = Column(
-        DateTime, default=utc_now, onupdate=utc_now, nullable=False
+        _UTC_DATETIME, default=utc_now, onupdate=utc_now, nullable=False
     )
     meta_data = Column(JSON, nullable=True)
 
@@ -280,7 +284,7 @@ class Message(Base):
     )
     role = Column(String(32), nullable=False)
     content = Column(Text, nullable=False)
-    created_at = Column(DateTime, default=utc_now, nullable=False)
+    created_at = Column(_UTC_DATETIME, default=utc_now, nullable=False)
     meta_data = Column(JSON, nullable=True)
 
     conversation = relationship("Conversation", back_populates="messages")

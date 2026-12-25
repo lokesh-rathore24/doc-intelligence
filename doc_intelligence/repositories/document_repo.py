@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from doc_intelligence.db.models import Chunk, Document
+from doc_intelligence.db.models import Chunk, Document, Embedding
 from doc_intelligence.exceptions import NotFoundError
 
 logger = logging.getLogger(__name__)
@@ -101,14 +101,24 @@ class DocumentRepository:
         return doc
 
     async def find_by_hash(
-        self, session: AsyncSession, knowledge_base_id: str, content_hash: str
+        self,
+        session: AsyncSession,
+        knowledge_base_id: str,
+        content_hash: str,
+        *,
+        statuses: Tuple[str, ...] = ("ready",),
     ) -> Optional[Document]:
-        stmt = select(Document).filter(
-            Document.knowledge_base_id == knowledge_base_id,
-            Document.content_hash == content_hash,
-            Document.status == "ready",
+        stmt = (
+            select(Document)
+            .filter(
+                Document.knowledge_base_id == knowledge_base_id,
+                Document.content_hash == content_hash,
+                Document.status.in_(statuses),
+            )
+            .order_by(Document.uploaded_at.desc(), Document.id.desc())
+            .limit(1)
         )
-        return (await session.execute(stmt)).scalar_one_or_none()
+        return (await session.execute(stmt)).scalars().first()
 
     async def count_chunks(self, session: AsyncSession, document_id: str) -> int:
         stmt = select(func.count(Chunk.id)).filter(Chunk.document_id == document_id)
@@ -151,7 +161,11 @@ class DocumentRepository:
     async def delete_chunks_by_document(
         self, session: AsyncSession, document_id: str
     ) -> int:
-        """Remove all Chunk rows (and cascade embeddings) for a document prior to re-indexing."""
+        """Remove all Chunk rows and matching Embedding rows prior to re-indexing."""
+        chunk_id_subq = select(Chunk.id).where(Chunk.document_id == document_id)
+        await session.execute(
+            sa_delete(Embedding).where(Embedding.chunk_id.in_(chunk_id_subq))
+        )
         res = await session.execute(
             sa_delete(Chunk).where(Chunk.document_id == document_id)
         )

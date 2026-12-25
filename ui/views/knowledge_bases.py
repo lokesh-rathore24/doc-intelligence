@@ -67,15 +67,30 @@ def _render_edit_kb_panel(base_url: str, kb: Dict[str, Any]) -> None:
                 index=strategies.index(cur_strat) if cur_strat in strategies else 0,
             )
 
+            cur_cs = int(kb.get("chunk_size", 2000))
+            cur_co = int(kb.get("chunk_overlap", 200))
+            cur_mc = int(kb.get("min_chunk_size", 200))
             k1, k2, k3 = st.columns(3)
             chunk_size = k1.number_input(
-                "Chunk Size", min_value=100, max_value=20000, value=int(kb.get("chunk_size", 2000)), step=100
+                "Chunk Size",
+                min_value=min(100, max(1, cur_cs)),
+                max_value=max(20000, cur_cs),
+                value=max(1, cur_cs),
+                step=100,
             )
             chunk_overlap = k2.number_input(
-                "Chunk Overlap", min_value=0, max_value=10000, value=int(kb.get("chunk_overlap", 200)), step=50
+                "Chunk Overlap",
+                min_value=0,
+                max_value=max(10000, cur_co),
+                value=max(0, cur_co),
+                step=50,
             )
             min_chunk_size = k3.number_input(
-                "Min Chunk Size", min_value=0, max_value=10000, value=int(kb.get("min_chunk_size", 200)), step=50
+                "Min Chunk Size",
+                min_value=0,
+                max_value=max(10000, cur_mc),
+                value=max(0, cur_mc),
+                step=50,
             )
 
             existing_meta = kb.get("metadata") or {}

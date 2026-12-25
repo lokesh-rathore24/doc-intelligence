@@ -66,9 +66,8 @@ async def lifespan(app: FastAPI):
         redact_database_url(config.database_url),
     )
 
-    await _seed_sample_kb_if_enabled(client)
-
     try:
+        await _seed_sample_kb_if_enabled(client)
         yield
     finally:
         logger.info("Shutting down Document Intelligence API...")
@@ -84,15 +83,15 @@ app = FastAPI(
 
 def _cors_settings() -> tuple[list[str], bool]:
     raw = os.getenv("DOC_INTEL_CORS_ORIGINS", "*").strip()
-    if not raw or raw == "*":
-        return ["*"], False
     origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if not origins or "*" in origins:
+        return ["*"], False
     allow_creds = os.getenv("DOC_INTEL_CORS_ALLOW_CREDENTIALS", "true").lower() in (
         "1",
         "true",
         "yes",
     )
-    return origins or ["*"], allow_creds
+    return origins, allow_creds
 
 
 _cors_origins, _cors_credentials = _cors_settings()

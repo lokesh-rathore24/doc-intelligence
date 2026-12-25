@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import random
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import httpx
@@ -17,6 +18,57 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 _DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+
+def _retry_delay(attempt: int, resp: Optional[httpx.Response] = None) -> float:
+    if resp is not None:
+        raw_ra = resp.headers.get("retry-after")
+        if raw_ra:
+            try:
+                return max(0.0, min(60.0, float(raw_ra)))
+            except ValueError:
+                pass
+    return (2**attempt) + random.uniform(0.0, 0.25)
+
+
+def _to_anthropic_blocks(content: Any) -> List[Dict[str, Any]]:
+    if isinstance(content, list):
+        blocks: List[Dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and not item.get("text"):
+                    continue
+                blocks.append(item)
+            elif isinstance(item, str) and item:
+                blocks.append({"type": "text", "text": item})
+        return blocks
+    text = str(content) if content is not None else ""
+    return [{"type": "text", "text": text}] if text else []
+
+
+def _append_coalesced(
+    anthropic_msgs: List[Dict[str, Any]], role: str, blocks: List[Dict[str, Any]]
+) -> None:
+    if not blocks:
+        return
+    if anthropic_msgs and anthropic_msgs[-1]["role"] == role:
+        prev = anthropic_msgs[-1]["content"]
+        if isinstance(prev, str):
+            prev_blocks = [{"type": "text", "text": prev}] if prev else []
+        else:
+            prev_blocks = list(prev)
+        prev_blocks.extend(blocks)
+        anthropic_msgs[-1]["content"] = prev_blocks
+    else:
+        if (
+            len(blocks) == 1
+            and blocks[0].get("type") == "text"
+            and isinstance(blocks[0].get("text"), str)
+        ):
+            anthropic_msgs.append({"role": role, "content": blocks[0]["text"]})
+        else:
+            anthropic_msgs.append({"role": role, "content": blocks})
 
 
 def _build_anthropic_payload(
@@ -26,6 +78,7 @@ def _build_anthropic_payload(
     temperature: float,
     max_tokens: Optional[int],
     tools: Optional[List[Dict[str, Any]]] = None,
+    response_schema: Optional[Dict[str, Any]] = None,
     stream: bool = False,
 ) -> Dict[str, Any]:
     system_parts: List[str] = []
@@ -35,7 +88,7 @@ def _build_anthropic_payload(
         role = msg.get("role", "user")
         content = msg.get("content", "")
         if role == "system":
-            if isinstance(content, str) and content:
+            if isinstance(content, str) and content.strip():
                 system_parts.append(content)
             continue
 
@@ -45,21 +98,12 @@ def _build_anthropic_payload(
                 "tool_use_id": msg.get("tool_call_id", ""),
                 "content": content if isinstance(content, str) else json.dumps(content),
             }
-            if anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
-                if isinstance(anthropic_msgs[-1]["content"], str):
-                    anthropic_msgs[-1]["content"] = [
-                        {"type": "text", "text": anthropic_msgs[-1]["content"]}
-                    ]
-                anthropic_msgs[-1]["content"].append(block)
-            else:
-                anthropic_msgs.append({"role": "user", "content": [block]})
+            _append_coalesced(anthropic_msgs, "user", [block])
             continue
 
         mapped_role = "assistant" if role == "assistant" else "user"
+        blocks = _to_anthropic_blocks(content)
         if role == "assistant" and msg.get("tool_calls"):
-            blocks: List[Dict[str, Any]] = []
-            if isinstance(content, str) and content:
-                blocks.append({"type": "text", "text": content})
             for tc in msg["tool_calls"]:
                 blocks.append(
                     {
@@ -69,14 +113,12 @@ def _build_anthropic_payload(
                         "input": tc.get("arguments") or {},
                     }
                 )
-            anthropic_msgs.append({"role": "assistant", "content": blocks})
-        elif isinstance(content, list):
-            anthropic_msgs.append({"role": mapped_role, "content": content})
-        else:
-            anthropic_msgs.append({"role": mapped_role, "content": str(content)})
+        _append_coalesced(anthropic_msgs, mapped_role, blocks)
 
     if not anthropic_msgs:
-        anthropic_msgs.append({"role": "user", "content": ""})
+        anthropic_msgs.append({"role": "user", "content": "Hello."})
+    elif anthropic_msgs[0]["role"] != "user":
+        anthropic_msgs.insert(0, {"role": "user", "content": "Continue."})
 
     payload: Dict[str, Any] = {
         "model": model,
@@ -86,14 +128,17 @@ def _build_anthropic_payload(
     }
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
+    if response_schema is not None:
+        payload["output_config"] = {
+            "format": {"type": "json_schema", "schema": response_schema}
+        }
     if tools:
         payload["tools"] = [
             {
                 "name": (t.get("function") or t)["name"],
                 "description": (t.get("function") or t).get("description", ""),
-                "input_schema": (t.get("function") or t).get(
-                    "parameters", {"type": "object", "properties": {}}
-                ),
+                "input_schema": (t.get("function") or t).get("parameters")
+                or {"type": "object", "properties": {}},
             }
             for t in tools
         ]
@@ -108,7 +153,7 @@ class AnthropicProvider(BaseModelProvider):
     provider_name = "anthropic"
     supports_vision = True
     supports_tools = True
-    default_llm_model = "claude-3-5-sonnet-latest"
+    default_llm_model = "claude-sonnet-4-20250514"
 
     def __init__(
         self,
@@ -119,6 +164,8 @@ class AnthropicProvider(BaseModelProvider):
         http_client: Optional[httpx.AsyncClient] = None,
         max_retries: int = 3,
     ) -> None:
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self._api_key = api_key
         self._api_key_resolver = api_key_resolver
         self._base_url = base_url.rstrip("/")
@@ -169,12 +216,12 @@ class AnthropicProvider(BaseModelProvider):
                 resp = await client.post(url, json=payload, headers=headers)
             except httpx.HTTPError as exc:
                 if attempt < self.max_retries - 1:
-                    await asyncio.sleep(2**attempt)
+                    await asyncio.sleep(_retry_delay(attempt))
                     continue
                 raise ProviderError(f"Anthropic HTTP error: {exc}") from exc
 
-            if resp.status_code in (429, 529, 503) and attempt < self.max_retries - 1:
-                await asyncio.sleep(2**attempt)
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries - 1:
+                await asyncio.sleep(_retry_delay(attempt, resp))
                 continue
             if resp.status_code >= 400:
                 raise ProviderError(
@@ -226,22 +273,20 @@ class AnthropicProvider(BaseModelProvider):
     ) -> Tuple[str, Dict[str, int]]:
         api_key = self._resolve_key()
         eff_messages = list(messages)
-        if json_mode or response_schema is not None:
-            schema_note = (
-                f" Return ONLY valid JSON matching schema: {json.dumps(response_schema)}"
-                if response_schema is not None
-                else " Return ONLY valid JSON."
-            )
-            eff_messages.append({"role": "system", "content": schema_note.strip()})
+        if json_mode and response_schema is None:
+            eff_messages.append({"role": "system", "content": "Return ONLY valid JSON."})
         payload = _build_anthropic_payload(
             model=model,
             messages=eff_messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            response_schema=response_schema,
         )
         data = await self._post_with_retry(
             f"{self._base_url}/messages", payload, self._headers(api_key)
         )
+        if data.get("stop_reason") == "refusal":
+            raise ProviderError("Anthropic refused to fulfill the request")
         text, _calls, usage = self._parse_response(data)
         return text, usage
 
@@ -314,10 +359,11 @@ class AnthropicProvider(BaseModelProvider):
             stream=True,
         )
         client = self._get_client()
-        in_tokens = 0
-        out_tokens = 0
 
         for attempt in range(self.max_retries):
+            in_tokens = 0
+            out_tokens = 0
+            yielded_any = False
             try:
                 async with client.stream(
                     "POST",
@@ -325,9 +371,12 @@ class AnthropicProvider(BaseModelProvider):
                     json=payload,
                     headers=self._headers(api_key),
                 ) as resp:
-                    if resp.status_code in (429, 529, 503) and attempt < self.max_retries - 1:
+                    if (
+                        resp.status_code in _RETRYABLE_STATUS_CODES
+                        and attempt < self.max_retries - 1
+                    ):
                         await resp.aread()
-                        await asyncio.sleep(2**attempt)
+                        await asyncio.sleep(_retry_delay(attempt, resp))
                         continue
                     if resp.status_code >= 400:
                         await resp.aread()
@@ -335,9 +384,9 @@ class AnthropicProvider(BaseModelProvider):
                             f"Anthropic streaming error ({resp.status_code}): {resp.text}"
                         )
                     async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data: "):
+                        if not line or not line.startswith("data:"):
                             continue
-                        raw = line[6:].strip()
+                        raw = line[5:].strip()
                         if not raw:
                             continue
                         try:
@@ -347,6 +396,14 @@ class AnthropicProvider(BaseModelProvider):
                                 f"Malformed JSON in Anthropic stream: {exc}"
                             ) from exc
                         etype = event.get("type")
+                        if etype == "error":
+                            err = event.get("error") or {}
+                            msg_txt = (
+                                err.get("message")
+                                if isinstance(err, dict)
+                                else str(err)
+                            ) or json.dumps(event)
+                            raise ProviderError(f"Anthropic stream error: {msg_txt}")
                         if etype == "message_start":
                             in_tokens = int(
                                 ((event.get("message") or {}).get("usage") or {}).get(
@@ -357,12 +414,19 @@ class AnthropicProvider(BaseModelProvider):
                         elif etype == "content_block_delta":
                             delta_text = (event.get("delta") or {}).get("text") or ""
                             if delta_text:
+                                yielded_any = True
                                 yield delta_text, None
                         elif etype == "message_delta":
+                            delta_obj = event.get("delta") or {}
+                            if delta_obj.get("stop_reason") == "refusal":
+                                raise ProviderError(
+                                    "Anthropic refused to fulfill the streaming request"
+                                )
                             out_tokens = int(
                                 (event.get("usage") or {}).get("output_tokens")
                                 or out_tokens
                             )
+                            yielded_any = True
                             yield "", {
                                 "prompt_tokens": in_tokens,
                                 "completion_tokens": out_tokens,
@@ -370,8 +434,8 @@ class AnthropicProvider(BaseModelProvider):
                             }
                     return
             except httpx.HTTPError as exc:
-                if attempt < self.max_retries - 1:
-                    await asyncio.sleep(2**attempt)
+                if not yielded_any and attempt < self.max_retries - 1:
+                    await asyncio.sleep(_retry_delay(attempt))
                     continue
                 raise ProviderError(f"Anthropic streaming HTTP error: {exc}") from exc
 

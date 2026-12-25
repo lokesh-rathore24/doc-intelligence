@@ -110,6 +110,7 @@ def ensure_session_defaults(default_api_url: str) -> None:
         "embedded_api_requested": False,
         "_custom_api_url_set": False,
         "_embedded_api_active": False,
+        "api_key": "",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -129,11 +130,11 @@ def sync_chat_settings_for_target(
     if st.session_state.get("_synced_chat_target") == target_key:
         return
     st.session_state._synced_chat_target = target_key
-    st.session_state.chat_temperature = float(temperature)
+    st.session_state.chat_temperature = float(min(2.0, max(0.0, temperature)))
     st.session_state.chat_use_kb = bool(use_kb)
-    st.session_state.chat_limit = int(limit)
-    st.session_state.chat_min_score = float(min_score)
-    st.session_state.chat_max_per_doc = int(max_per_doc)
+    st.session_state.chat_limit = int(min(100, max(1, limit)))
+    st.session_state.chat_min_score = float(min(1.0, max(0.0, min_score)))
+    st.session_state.chat_max_per_doc = int(min(50, max(1, max_per_doc)))
     st.session_state.chat_doc_filter = []
     st.session_state.chat_agent_scope_kb = None
 
@@ -430,7 +431,7 @@ def render_conversation_sidebar(base_url: str, list_path: str) -> None:
         if st.button(
             toggle_label,
             key="toggle_all_convs_btn",
-            type="tertiary" if hasattr(st, "button") else "secondary",
+            type="secondary",
             **stretch_kwargs(st.button),
         ):
             st.session_state.show_all_convs = not st.session_state.show_all_convs

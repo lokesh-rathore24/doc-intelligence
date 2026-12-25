@@ -55,6 +55,7 @@ from doc_intelligence.schemas import (
     SearchResponse,
     SourceCitation,
 )
+from doc_intelligence.utils import UNSET
 
 logger = logging.getLogger(__name__)
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -252,27 +253,36 @@ class AsyncDocIntelligence:
             callback_handler=callback_handler,
         )
         self._sqlite_write_lock = asyncio.Lock()
+        self._init_lock = asyncio.Lock()
         self._initialized = False
 
     async def initialize(self) -> "AsyncDocIntelligence":
         """Initialize database tables."""
-        if not self._initialized:
-            await self.database.init_db()
-            self._initialized = True
-            logger.info(
-                "AsyncDocIntelligence initialized (db=%s)",
-                redact_database_url(self.config.database_url),
-            )
+        if self._initialized:
+            return self
+        async with self._init_lock:
+            if not self._initialized:
+                await self.database.init_db()
+                self._initialized = True
+                logger.info(
+                    "AsyncDocIntelligence initialized (db=%s)",
+                    redact_database_url(self.config.database_url),
+                )
         return self
 
     async def close(self) -> None:
-        """Close database engine, model providers, and clear cached vectors."""
+        """Close database engine, model providers, vector store, and clear cached vectors."""
         self.vector_store.clear_cache()
         self.search_service.bm25_index.clear_cache()
-        await self.providers.close()
-        await self.database.close()
-        self._initialized = False
-        logger.info("AsyncDocIntelligence closed")
+        try:
+            await self.vector_store.close()
+        finally:
+            try:
+                await self.providers.close()
+            finally:
+                await self.database.close()
+                self._initialized = False
+                logger.info("AsyncDocIntelligence closed")
 
     async def __aenter__(self) -> "AsyncDocIntelligence":
         return await self.initialize()
@@ -398,10 +408,10 @@ class AsyncDocIntelligence:
         kb_id: str,
         *,
         name: Optional[str] = None,
-        description: Optional[str] = None,
-        system_prompt: Optional[str] = None,
-        llm_provider: Optional[str] = None,
-        llm_model: Optional[str] = None,
+        description: Any = UNSET,
+        system_prompt: Any = UNSET,
+        llm_provider: Any = UNSET,
+        llm_model: Any = UNSET,
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
         min_chunk_size: Optional[int] = None,
@@ -423,15 +433,18 @@ class AsyncDocIntelligence:
 
         resolved_provider = llm_provider
         resolved_model = llm_model
-        if llm_provider is not None or llm_model is not None:
+        has_provider = llm_provider is not UNSET and llm_provider is not None
+        has_model = llm_model is not UNSET and llm_model is not None
+        if has_provider or has_model:
             p, m = self.providers.resolve_llm(
-                provider=llm_provider, model=llm_model
+                provider=llm_provider if has_provider else None,
+                model=llm_model if has_model else None,
             )
-            if llm_provider is not None:
+            if has_provider:
                 resolved_provider = p
             elif infer_provider_from_model(llm_model):
                 resolved_provider = p
-            if llm_provider is not None and llm_model is None:
+            if has_provider and not has_model:
                 resolved_model = m
 
         async with self.database.session() as session:
@@ -619,33 +632,40 @@ class AsyncDocIntelligence:
         *,
         name: Optional[str] = None,
         system_prompt: Optional[str] = None,
-        description: Optional[str] = None,
+        description: Any = UNSET,
         knowledge_base_id: Optional[str] = None,
         knowledge_base_ids: Optional[Sequence[str]] = None,
-        llm_provider: Optional[str] = None,
-        llm_model: Optional[str] = None,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
+        llm_provider: Any = UNSET,
+        llm_model: Any = UNSET,
+        temperature: Any = UNSET,
+        max_tokens: Any = UNSET,
         use_knowledge_base: Optional[bool] = None,
         retrieval_limit: Optional[int] = None,
-        min_similarity_score: Optional[float] = None,
-        max_per_document: Optional[int] = None,
-        default_filters: Optional[Dict[str, Any]] = None,
+        min_similarity_score: Any = UNSET,
+        max_per_document: Any = UNSET,
+        default_filters: Any = UNSET,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> AgentInfo:
         """Update an agent's prompt, settings, or assigned knowledge bases."""
         await self.initialize()
+        if name is not None and not name.strip():
+            raise ValidationError("Agent name cannot be empty")
         if system_prompt is not None and not system_prompt.strip():
             raise ValidationError("Agent system_prompt cannot be empty")
         eff_provider = llm_provider
         eff_model = llm_model
-        if llm_provider is not None or llm_model is not None:
-            p, m = self.providers.resolve_llm(provider=llm_provider, model=llm_model)
-            if llm_provider is not None:
+        has_provider = llm_provider is not UNSET and llm_provider is not None
+        has_model = llm_model is not UNSET and llm_model is not None
+        if has_provider or has_model:
+            p, m = self.providers.resolve_llm(
+                provider=llm_provider if has_provider else None,
+                model=llm_model if has_model else None,
+            )
+            if has_provider:
                 eff_provider = p
             elif infer_provider_from_model(llm_model):
                 eff_provider = p
-            if llm_provider is not None and llm_model is None:
+            if has_provider and not has_model:
                 eff_model = m
         resolved_kbs = self._merge_kb_ids(knowledge_base_id, knowledge_base_ids)
 
@@ -739,7 +759,7 @@ class AsyncDocIntelligence:
     ) -> DocumentInfo:
         """Upload, chunk, and index a document into a knowledge base."""
         await self.initialize()
-        data, resolved_name = self._read_source(source, filename)
+        data, resolved_name = await asyncio.to_thread(self._read_source, source, filename)
 
         async with self.database.session() as session:
             kb = await self.kb_repo.get_or_raise(session, kb_id)
@@ -809,8 +829,9 @@ class AsyncDocIntelligence:
         Useful when queuing background ingestion tasks in web servers.
         """
         await self.initialize()
-        data, resolved_name = self._read_source(source, filename)
+        data, resolved_name = await asyncio.to_thread(self._read_source, source, filename)
         async with self.database.session() as session:
+            await self.kb_repo.get_or_raise(session, kb_id)
             doc, is_dup = await self.ingestion_pipeline.create_pending_document(
                 session,
                 knowledge_base_id=kb_id,
@@ -904,6 +925,7 @@ class AsyncDocIntelligence:
         dir_path = Path(directory)
         if not dir_path.exists() or not dir_path.is_dir():
             raise FileNotFoundError(f"Directory not found: {dir_path}")
+        await self.initialize()
 
         allowed = (
             {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
@@ -992,6 +1014,8 @@ class AsyncDocIntelligence:
                 )
                 return _doc_to_schema(doc, chunk_count=chunk_count)
         except Exception as exc:
+            self.vector_store.invalidate_kb(actual_kb_id)
+            self.search_service.bm25_index.invalidate_kb(actual_kb_id)
             async with self.database.session() as err_session:
                 failed_doc = await self.doc_repo.get(err_session, document_id)
                 if failed_doc is not None:
@@ -1098,7 +1122,7 @@ class AsyncDocIntelligence:
             if chunks:
                 return doc, "\n\n".join(c.text for c in chunks)
             if doc.file_path and not doc.file_path.startswith("memory://"):
-                raw = Path(doc.file_path).read_bytes()
+                raw = await asyncio.to_thread(Path(doc.file_path).read_bytes)
                 extracted = await self.extractor.extract_document_async(
                     raw, doc.filename
                 )
@@ -1151,7 +1175,9 @@ class AsyncDocIntelligence:
                 )
 
         if text is None:
-            data, resolved_name = self._read_source(source_or_document_id, filename)
+            data, resolved_name = await asyncio.to_thread(
+                self._read_source, source_or_document_id, filename
+            )
             eff_ocr = ocr_strategy or self.config.default_ocr_strategy
             eff_vis = (
                 self.config.default_vision_extraction
@@ -1277,6 +1303,8 @@ class AsyncDocIntelligence:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -1300,6 +1328,8 @@ class AsyncDocIntelligence:
                 rerank=rerank,
                 expand_neighbors=expand_neighbors,
                 rewrite_query=rewrite_query,
+                agentic=agentic,
+                max_agent_steps=max_agent_steps,
                 llm_provider=llm_provider,
                 llm_model=llm_model,
                 max_tokens=max_tokens,
@@ -1322,6 +1352,8 @@ class AsyncDocIntelligence:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -1343,6 +1375,8 @@ class AsyncDocIntelligence:
             rerank=rerank,
             expand_neighbors=expand_neighbors,
             rewrite_query=rewrite_query,
+            agentic=agentic,
+            max_agent_steps=max_agent_steps,
             llm_provider=llm_provider,
             llm_model=llm_model,
             max_tokens=max_tokens,
@@ -1589,18 +1623,26 @@ class DocIntelligence:
             **config_overrides,
         )
         self._loop = asyncio.new_event_loop()
+        self._loop_ready = threading.Event()
         self._thread = threading.Thread(
             target=self._run_loop, name="doc-intelligence-loop", daemon=True
         )
         self._thread.start()
+        self._loop_ready.wait(timeout=5.0)
         try:
             self._run(self._async_client.initialize())
         except Exception:
             self.close()
             raise
 
+    @property
+    def config(self) -> DocIntelligenceConfig:
+        """Expose the active configuration from the underlying async client."""
+        return self._async_client.config
+
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
         self._loop.run_forever()
 
     def _run(self, coro, timeout: Optional[float] = None):
@@ -1615,11 +1657,13 @@ class DocIntelligence:
                     await self._async_client.close()
                     await asyncio.sleep(0.02)
 
-                self._run(_shutdown())
+                self._run(_shutdown(), timeout=10.0)
+            except Exception as exc:
+                logger.debug("Error during synchronous client shutdown: %s", exc)
             finally:
                 self._loop.call_soon_threadsafe(self._loop.stop)
                 self._thread.join(timeout=5)
-            if not self._loop.is_running():
+            if not self._loop.is_running() and not self._thread.is_alive():
                 self._loop.close()
         elif not self._loop.is_closed():
             self._loop.close()
@@ -1682,10 +1726,10 @@ class DocIntelligence:
         kb_id: str,
         *,
         name: Optional[str] = None,
-        description: Optional[str] = None,
-        system_prompt: Optional[str] = None,
-        llm_provider: Optional[str] = None,
-        llm_model: Optional[str] = None,
+        description: Any = UNSET,
+        system_prompt: Any = UNSET,
+        llm_provider: Any = UNSET,
+        llm_model: Any = UNSET,
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
         min_chunk_size: Optional[int] = None,
@@ -1780,18 +1824,18 @@ class DocIntelligence:
         *,
         name: Optional[str] = None,
         system_prompt: Optional[str] = None,
-        description: Optional[str] = None,
+        description: Any = UNSET,
         knowledge_base_id: Optional[str] = None,
         knowledge_base_ids: Optional[Sequence[str]] = None,
-        llm_provider: Optional[str] = None,
-        llm_model: Optional[str] = None,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
+        llm_provider: Any = UNSET,
+        llm_model: Any = UNSET,
+        temperature: Any = UNSET,
+        max_tokens: Any = UNSET,
         use_knowledge_base: Optional[bool] = None,
         retrieval_limit: Optional[int] = None,
-        min_similarity_score: Optional[float] = None,
-        max_per_document: Optional[int] = None,
-        default_filters: Optional[Dict[str, Any]] = None,
+        min_similarity_score: Any = UNSET,
+        max_per_document: Any = UNSET,
+        default_filters: Any = UNSET,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> AgentInfo:
         """Update an agent's configuration or assigned knowledge bases."""
@@ -2067,6 +2111,8 @@ class DocIntelligence:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -2088,6 +2134,8 @@ class DocIntelligence:
                 rerank=rerank,
                 expand_neighbors=expand_neighbors,
                 rewrite_query=rewrite_query,
+                agentic=agentic,
+                max_agent_steps=max_agent_steps,
                 llm_provider=llm_provider,
                 llm_model=llm_model,
                 max_tokens=max_tokens,
@@ -2104,10 +2152,12 @@ class DocIntelligence:
 
         async def _produce() -> None:
             task_holder["task"] = asyncio.current_task()
+            stream = None
             try:
                 if stop_event.is_set():
                     return
-                async for item in async_iter_factory():
+                stream = async_iter_factory()
+                async for item in stream:
                     if stop_event.is_set():
                         break
                     q.put((None, item))
@@ -2116,16 +2166,25 @@ class DocIntelligence:
             except Exception as exc:
                 q.put((exc, None))
             finally:
+                if stream is not None:
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
                 q.put((None, sentinel))
                 done_event.set()
 
         future = asyncio.run_coroutine_threadsafe(_produce(), self._loop)
         try:
             while True:
-                exc, item = q.get()
+                exc, item = q.get(timeout=self._request_timeout)
                 if exc is not None:
                     raise exc
                 if item is sentinel:
+                    if future.cancelled():
+                        raise RuntimeError("Stream producer was cancelled")
                     break
                 yield item
         finally:
@@ -2153,6 +2212,8 @@ class DocIntelligence:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -2174,6 +2235,8 @@ class DocIntelligence:
                 rerank=rerank,
                 expand_neighbors=expand_neighbors,
                 rewrite_query=rewrite_query,
+                agentic=agentic,
+                max_agent_steps=max_agent_steps,
                 llm_provider=llm_provider,
                 llm_model=llm_model,
                 max_tokens=max_tokens,

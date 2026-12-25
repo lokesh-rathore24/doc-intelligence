@@ -148,6 +148,11 @@ with st.sidebar:
         if st.session_state.get("_embedded_api_active"):
             st.caption("Built-in FastAPI server is running in this process.")
         new_url = st.text_input("API Base URL", value=base_url)
+        new_api_key = st.text_input(
+            "API Key (optional)",
+            value=st.session_state.get("api_key", ""),
+            type="password",
+        )
         if st.button(
             "Apply & Check",
             key="apply_api_url_btn",
@@ -155,6 +160,7 @@ with st.sidebar:
             **stretch_kwargs(st.button),
         ):
             cleaned = new_url.strip() or "http://localhost:8000"
+            st.session_state.api_key = new_api_key.strip()
             st.session_state._custom_api_url_set = True
             if cleaned != st.session_state.api_base_url:
                 st.session_state.api_base_url = cleaned

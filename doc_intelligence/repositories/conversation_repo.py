@@ -157,14 +157,19 @@ class ConversationRepository:
         conversation_id: str,
         limit: Optional[int] = None,
         offset: int = 0,
+        *,
+        latest: bool = False,
     ) -> List[Message]:
-        if limit is not None and limit > 0:
+        if limit == 0:
+            return []
+        safe_offset = max(0, offset)
+        if latest and limit is not None and limit > 0:
             # Fetch the most recent `limit` messages, then reverse back to chronological order
             stmt = (
                 select(Message)
                 .filter(Message.conversation_id == conversation_id)
                 .order_by(Message.created_at.desc(), Message.id.desc())
-                .offset(max(0, offset))
+                .offset(safe_offset)
                 .limit(limit)
             )
             rows = list((await session.execute(stmt)).scalars().all())
@@ -174,9 +179,11 @@ class ConversationRepository:
         stmt = (
             select(Message)
             .filter(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at, Message.id)
-            .offset(max(0, offset))
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .offset(safe_offset)
         )
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         return list((await session.execute(stmt)).scalars().all())
 
     async def get_summary_stats(

@@ -1,37 +1,48 @@
-# Use Python 3.11 slim image as base
-FROM python:3.11-slim
+# Build stage: compile/install dependencies and non-editable package into /app/.venv
+FROM python:3.11-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /uvx /bin/
 
 WORKDIR /app
 
-# Install system dependencies for PDF processing and healthchecks
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
-    curl \
     && rm -rf /var/lib/apt/lists/*
 
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    PATH="/app/.venv/bin:$PATH"
+    UV_LINK_MODE=copy
 
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project --extra server --extra docx
 
 COPY doc_intelligence/ ./doc_intelligence/
 COPY app/ ./app/
-COPY sample_data/ ./sample_data/
+COPY ui/ ./ui/
 RUN uv sync --frozen --no-dev --no-editable --extra server --extra docx
+
+
+# Runtime stage: copy only the self-contained venv and sample data
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/.venv /app/.venv
+COPY sample_data/ ./sample_data/
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    DATABASE_URL=sqlite+aiosqlite:///./data/rag_pipeline.db \
+    DOC_INTEL_STORAGE_DIR=/app/data/uploads
 
 RUN useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /app/data/uploads \
     && chown -R appuser:appuser /app
 USER appuser
 EXPOSE 8000
-ENV PYTHONUNBUFFERED=1
-ENV PYTHONPATH=/app
-ENV DATABASE_URL=sqlite+aiosqlite:///./data/rag_pipeline.db
-ENV DOC_INTEL_STORAGE_DIR=/app/data/uploads
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1

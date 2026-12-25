@@ -7,9 +7,10 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
 
-from doc_intelligence.utils import utc_now
+from doc_intelligence.utils import UNSET, utc_now
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -89,7 +90,11 @@ class AgentRepository:
             meta_data=metadata or {},
         )
         session.add(agent)
-        await session.flush()
+        try:
+            async with session.begin_nested():
+                await session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(f"Agent with name '{name}' already exists") from exc
 
         base_time = utc_now()
         for idx, kb_id in enumerate(valid_kb_ids):
@@ -214,58 +219,62 @@ class AgentRepository:
         session: AsyncSession,
         agent_id: str,
         *,
-        name: Optional[str] = None,
-        description: Optional[str] = None,
-        system_prompt: Optional[str] = None,
-        knowledge_base_ids: Optional[Sequence[str]] = None,
-        llm_provider: Optional[str] = None,
-        llm_model: Optional[str] = None,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        use_knowledge_base: Optional[bool] = None,
-        retrieval_limit: Optional[int] = None,
-        min_similarity_score: Optional[float] = None,
-        max_per_document: Optional[int] = None,
-        default_filters: Optional[Dict] = None,
-        metadata: Optional[Dict] = None,
+        name: Optional[str] = UNSET,
+        description: Optional[str] = UNSET,
+        system_prompt: Optional[str] = UNSET,
+        knowledge_base_ids: Optional[Sequence[str]] = UNSET,
+        llm_provider: Optional[str] = UNSET,
+        llm_model: Optional[str] = UNSET,
+        temperature: Optional[float] = UNSET,
+        max_tokens: Optional[int] = UNSET,
+        use_knowledge_base: Optional[bool] = UNSET,
+        retrieval_limit: Optional[int] = UNSET,
+        min_similarity_score: Optional[float] = UNSET,
+        max_per_document: Optional[int] = UNSET,
+        default_filters: Optional[Dict] = UNSET,
+        metadata: Optional[Dict] = UNSET,
     ) -> Agent:
         agent = await self.get_or_raise(session, agent_id)
-        if name is not None and name != agent.name:
+        if name is not UNSET and name is not None and name != agent.name:
             conflict = await self.get_by_name(session, name)
             if conflict is not None:
                 raise ConflictError(f"Agent with name '{name}' already exists")
             agent.name = name
-        if description is not None:
+        if description is not UNSET:
             agent.description = description
-        if system_prompt is not None:
+        if system_prompt is not UNSET and system_prompt is not None:
             agent.system_prompt = system_prompt
-        if llm_provider is not None:
+        if llm_provider is not UNSET:
             agent.llm_provider = llm_provider
-        if llm_model is not None:
+        if llm_model is not UNSET:
             agent.llm_model = llm_model
-        if temperature is not None:
+        if temperature is not UNSET and temperature is not None:
             agent.temperature = temperature
-        if max_tokens is not None:
+        if max_tokens is not UNSET:
             agent.max_tokens = max_tokens
-        if use_knowledge_base is not None:
+        if use_knowledge_base is not UNSET and use_knowledge_base is not None:
             agent.use_knowledge_base = use_knowledge_base
-        if retrieval_limit is not None:
+        if retrieval_limit is not UNSET and retrieval_limit is not None:
             agent.retrieval_limit = retrieval_limit
-        if min_similarity_score is not None:
+        if min_similarity_score is not UNSET and min_similarity_score is not None:
             agent.min_similarity_score = min_similarity_score
-        if max_per_document is not None:
+        if max_per_document is not UNSET:
             agent.max_per_document = max_per_document
-        if default_filters is not None:
+        if default_filters is not UNSET:
             agent.default_filters = default_filters
-        if metadata is not None:
+        if metadata is not UNSET:
             agent.meta_data = metadata
 
-        if knowledge_base_ids is not None:
+        if knowledge_base_ids is not UNSET and knowledge_base_ids is not None:
             await self.set_knowledge_bases(session, agent, knowledge_base_ids)
             return await self.get_or_raise(session, agent.id)
 
         agent.updated_at = utc_now()
-        await session.flush()
+        try:
+            async with session.begin_nested():
+                await session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(f"Agent with name '{agent.name}' already exists") from exc
         logger.debug("Updated agent id=%s name=%s", agent.id, agent.name)
         return await self.get_or_raise(session, agent.id)
 

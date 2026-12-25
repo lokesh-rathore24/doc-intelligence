@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
+import random
 import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
@@ -41,7 +44,7 @@ class LexicalOverlapReranker(BaseReranker):
         *,
         top_k: int,
     ) -> List[Dict[str, Any]]:
-        if not chunks:
+        if top_k <= 0 or not chunks:
             return []
         q_tokens = set(tokenize(query))
         q_lower = query.strip().lower()
@@ -82,7 +85,7 @@ class LLMReranker(BaseReranker):
         *,
         top_k: int,
     ) -> List[Dict[str, Any]]:
-        if not chunks:
+        if top_k <= 0 or not chunks:
             return []
         pname, mname = self.providers.resolve_llm(
             provider=self.provider, model=self.model
@@ -111,25 +114,25 @@ class LLMReranker(BaseReranker):
             )
             cleaned = re.sub(r"^```(?:json)?\s*\n?|\n?```\s*$", "", raw.strip())
             parsed = json.loads(cleaned)
-            score_map = {
-                int(entry["index"]): max(0.0, min(1.0, float(entry["score"])))
-                for entry in (parsed.get("scores") or [])
-                if "index" in entry and "score" in entry
-            }
+            score_map: Dict[int, float] = {}
+            for entry in parsed.get("scores") or []:
+                if isinstance(entry, dict) and "index" in entry and "score" in entry:
+                    val = float(entry["score"])
+                    if math.isfinite(val):
+                        score_map[int(entry["index"])] = max(0.0, min(1.0, val))
         except Exception as exc:
             logger.warning("LLMReranker fallback to input order: %s", exc)
             return chunks[:top_k]
 
-        rescored: List[Dict[str, Any]] = []
+        scored_pairs: List[tuple[float, float, Dict[str, Any]]] = []
         for idx, chunk in enumerate(chunks):
             item = dict(chunk)
-            if idx in score_map:
-                item["similarity_score"] = score_map[idx]
-            rescored.append(item)
-        rescored.sort(
-            key=lambda c: float(c.get("similarity_score") or 0.0), reverse=True
-        )
-        return rescored[:top_k]
+            orig = float(chunk.get("similarity_score") or 0.0)
+            new_score = score_map[idx] if idx in score_map else 0.0
+            item["similarity_score"] = new_score
+            scored_pairs.append((new_score, orig, item))
+        scored_pairs.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        return [item for _, _, item in scored_pairs[:top_k]]
 
 
 class CohereReranker(BaseReranker):
@@ -142,11 +145,16 @@ class CohereReranker(BaseReranker):
         model: str = "rerank-v3.5",
         base_url: str = "https://api.cohere.com/v2/rerank",
         http_client: Optional[httpx.AsyncClient] = None,
+        max_retries: int = 3,
     ) -> None:
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self._api_key = api_key
         self.model = model
         self.base_url = base_url
         self._http_client = http_client
+        self._owns_client = http_client is None
+        self.max_retries = max_retries
 
     async def rerank(
         self,
@@ -157,39 +165,64 @@ class CohereReranker(BaseReranker):
     ) -> List[Dict[str, Any]]:
         import os
 
-        if not chunks:
+        if top_k <= 0 or not chunks:
             return []
         key = self._api_key or os.getenv("COHERE_API_KEY")
         if not key:
             raise ConfigurationError("COHERE_API_KEY is required for CohereReranker")
 
-        client = self._http_client or httpx.AsyncClient(timeout=30.0)
-        owns_client = self._http_client is None
-        try:
-            resp = await client.post(
-                self.base_url,
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": self.model,
-                    "query": query,
-                    "documents": [c.get("text", "") for c in chunks],
-                    "top_n": min(top_k, len(chunks)),
-                },
-            )
+        if self._http_client is None and self._owns_client:
+            self._http_client = httpx.AsyncClient(timeout=30.0)
+        client = self._http_client
+        if client is None:
+            raise ConfigurationError("CohereReranker HTTP client unavailable")
+
+        payload = {
+            "model": self.model,
+            "query": query,
+            "documents": [c.get("text", "") for c in chunks],
+            "top_n": min(top_k, len(chunks)),
+        }
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        data: Optional[Dict[str, Any]] = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = await client.post(self.base_url, headers=headers, json=payload)
+            except httpx.HTTPError as exc:
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep((2**attempt) + random.uniform(0.0, 0.25))
+                    continue
+                raise ProviderError(f"Cohere rerank HTTP error: {exc}") from exc
+
+            if resp.status_code in (408, 429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
+                await asyncio.sleep((2**attempt) + random.uniform(0.0, 0.25))
+                continue
             if resp.status_code >= 400:
                 raise ProviderError(
                     f"Cohere rerank error ({resp.status_code}): {resp.text}"
                 )
-            data = resp.json()
-        finally:
-            if owns_client:
-                await client.aclose()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise ProviderError(f"Invalid Cohere rerank JSON response: {exc}") from exc
+            break
+
+        if not isinstance(data, dict):
+            raise ProviderError("Cohere rerank failed after retries")
 
         reranked: List[Dict[str, Any]] = []
         for entry in data.get("results") or []:
             idx = int(entry["index"])
             if 0 <= idx < len(chunks):
+                score = float(entry["relevance_score"])
+                if not math.isfinite(score):
+                    score = 0.0
                 item = dict(chunks[idx])
-                item["similarity_score"] = float(entry["relevance_score"])
+                item["similarity_score"] = max(0.0, min(1.0, score))
                 reranked.append(item)
         return reranked[:top_k]
+
+    async def close(self) -> None:
+        if self._owns_client and self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None

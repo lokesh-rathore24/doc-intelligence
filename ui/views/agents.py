@@ -77,11 +77,12 @@ def _render_edit_agent_panel(
                 float(agent.get("temperature", 0.7)),
                 0.05,
             )
+            cur_mt = int(agent.get("max_tokens") or 0)
             max_tokens = c4.number_input(
                 "Max Tokens (0 = default)",
                 min_value=0,
-                max_value=32768,
-                value=int(agent.get("max_tokens") or 0),
+                max_value=max(32768, cur_mt),
+                value=max(0, cur_mt),
                 step=128,
             )
 
@@ -91,24 +92,26 @@ def _render_edit_agent_panel(
                     "Use Knowledge Base (RAG)",
                     value=bool(agent.get("use_knowledge_base", True)),
                 )
+                cur_rl = int(agent.get("retrieval_limit", 10))
                 retrieval_limit = r2.number_input(
                     "Retrieval Limit",
-                    min_value=1,
-                    max_value=100,
-                    value=int(agent.get("retrieval_limit", 10)),
+                    min_value=min(1, cur_rl),
+                    max_value=max(100, cur_rl),
+                    value=max(1, cur_rl),
                 )
                 min_score = r3.slider(
                     "Min Score",
                     0.0,
                     1.0,
-                    float(agent.get("min_similarity_score", 0.3)),
+                    float(min(1.0, max(0.0, agent.get("min_similarity_score", 0.3)))),
                     0.05,
                 )
+                cur_mpd = int(agent.get("max_per_document") or 3)
                 max_per_doc = r4.number_input(
                     "Max / Doc",
-                    min_value=1,
-                    max_value=50,
-                    value=int(agent.get("max_per_document") or 3),
+                    min_value=min(1, cur_mpd),
+                    max_value=max(50, cur_mpd),
+                    value=max(1, cur_mpd),
                 )
                 existing_filters = agent.get("default_filters") or {}
                 default_filters_raw = st.text_area(

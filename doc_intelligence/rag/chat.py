@@ -16,7 +16,7 @@ from doc_intelligence.config import DocIntelligenceConfig
 from doc_intelligence.db.database import Database
 from doc_intelligence.db.models import KnowledgeBase
 from doc_intelligence.db.vector_store import BaseVectorStore
-from doc_intelligence.exceptions import ValidationError
+from doc_intelligence.exceptions import NotFoundError, ValidationError
 from doc_intelligence.ingestion.chunking import count_units
 from doc_intelligence.ingestion.embeddings import EmbeddingService
 from doc_intelligence.prompts import (
@@ -79,6 +79,7 @@ class _PreparedTurn:
     scoped_kb_id: Optional[str] = None
     retrieval_ms: Optional[float] = None
     agentic_result: Optional[Tuple[str, Dict[str, int]]] = None
+    agentic_params: Optional[Dict[str, Any]] = None
 
 
 class RAGService:
@@ -165,7 +166,7 @@ class RAGService:
             )
         return sections, sources
 
-    def _build_llm_messages(
+    def _build_llm_messages_with_count(
         self,
         *,
         system_prompt: str,
@@ -173,7 +174,7 @@ class RAGService:
         history: List[Dict[str, str]],
         context_sections: List[str],
         use_knowledge_base: bool,
-    ) -> List[Dict[str, str]]:
+    ) -> Tuple[List[Dict[str, str]], int]:
         limit = self.config.conversation_history_limit
         recent = (
             history[-limit:]
@@ -185,6 +186,9 @@ class RAGService:
             for msg in recent
             if msg.get("role") and msg.get("content") is not None
         ]
+        # Avoid starting trimmed history on an orphaned assistant message
+        while clean_history and clean_history[0]["role"] == "assistant":
+            clean_history.pop(0)
         active_sections = list(context_sections)
 
         def _assemble(
@@ -213,11 +217,38 @@ class RAGService:
         if budget is not None:
             while clean_history and _total_tokens(assembled) > budget:
                 clean_history.pop(0)
+                while clean_history and clean_history[0]["role"] == "assistant":
+                    clean_history.pop(0)
                 assembled = _assemble(clean_history, active_sections)
             while len(active_sections) > 1 and _total_tokens(assembled) > budget:
                 active_sections.pop()
                 assembled = _assemble(clean_history, active_sections)
+            if len(active_sections) == 1 and _total_tokens(assembled) > budget:
+                # Trim the single remaining section to respect max_context_tokens
+                overhead = _total_tokens(_assemble(clean_history, []))
+                allowed_ctx_tokens = max(64, budget - overhead)
+                char_cap = max(128, allowed_ctx_tokens * 3)
+                active_sections[0] = active_sections[0][:char_cap].rstrip()
+                assembled = _assemble(clean_history, active_sections)
 
+        return assembled, len(active_sections)
+
+    def _build_llm_messages(
+        self,
+        *,
+        system_prompt: str,
+        query: str,
+        history: List[Dict[str, str]],
+        context_sections: List[str],
+        use_knowledge_base: bool,
+    ) -> List[Dict[str, str]]:
+        assembled, _ = self._build_llm_messages_with_count(
+            system_prompt=system_prompt,
+            query=query,
+            history=history,
+            context_sections=context_sections,
+            use_knowledge_base=use_knowledge_base,
+        )
         return assembled
 
     async def _rewrite_query_with_history(
@@ -334,17 +365,22 @@ class RAGService:
             )
             return []
 
-        if len(kbs) == 1:
+        if len(kbs) == 1 or len(per_kb_lists) == 1:
+            merged_single = _apply_per_doc_cap(per_kb_lists[0], limit, max_per_document)
             await emit_callback(
                 self.callback_handler,
                 "on_retrieval_end",
                 kb_ids=kb_ids,
                 query=query,
-                result_count=len(per_kb_lists[0]),
+                result_count=len(merged_single),
                 latency_ms=round((time.perf_counter() - t0) * 1000, 2),
             )
-            logger.debug("Retrieved %d chunk(s) from kb=%s", len(per_kb_lists[0]), kbs[0].id)
-            return per_kb_lists[0]
+            logger.debug(
+                "Retrieved %d chunk(s) from kb=%s",
+                len(merged_single),
+                merged_single[0].get("knowledge_base_id", kbs[0].id),
+            )
+            return merged_single
 
         # Fuse heterogeneous KBs by RRF rank so differing embedding scales don't dominate
         fused = reciprocal_rank_fusion(
@@ -413,14 +449,18 @@ class RAGService:
             is_new_conv = True
 
         if len(normalized) > 1:
+            last_user_idx = max(
+                idx for idx, m in enumerate(normalized) if m.role == "user" and m.content.strip()
+            )
             history = [
-                {"role": m.role, "content": m.content} for m in normalized[:-1]
+                {"role": m.role, "content": m.content} for m in normalized[:last_user_idx]
             ]
-        elif not is_new_conv:
+        elif not is_new_conv and self.config.conversation_history_limit > 0:
             db_messages = await self.conv_repo.get_messages(
                 session,
                 conv_id,
-                limit=self.config.conversation_history_limit or None,
+                limit=self.config.conversation_history_limit,
+                latest=True,
             )
             history = [{"role": m.role, "content": m.content} for m in db_messages]
         else:
@@ -467,7 +507,7 @@ class RAGService:
         )
 
         chosen_provider, chosen_model = self.providers.resolve_llm(
-            provider=llm_provider or kb.llm_provider,
+            provider=llm_provider or (None if llm_model else kb.llm_provider),
             model=llm_model
             or (
                 None
@@ -523,13 +563,15 @@ class RAGService:
             if kb.system_prompt and kb.system_prompt.strip()
             else DEFAULT_SYSTEM_PROMPT
         )
-        llm_messages = self._build_llm_messages(
+        llm_messages, kept_sections = self._build_llm_messages_with_count(
             system_prompt=system_prompt,
             query=query,
             history=history,
             context_sections=context_sections,
             use_knowledge_base=use_knowledge_base,
         )
+        if use_knowledge_base and kept_sections < len(sources):
+            sources = sources[:kept_sections]
 
         return _PreparedTurn(
             knowledge_base_id=kb.id,
@@ -646,7 +688,7 @@ class RAGService:
             else rewrite_query
         )
         retrieval_query = query
-        if eff_use_kb and target_kbs and eff_rewrite and history:
+        if eff_use_kb and target_kbs and eff_rewrite and history and not agentic:
             retrieval_query = await self._rewrite_query_with_history(
                 query=query,
                 history=history,
@@ -657,12 +699,11 @@ class RAGService:
         sources: List[SourceCitation] = []
         context_sections: List[str] = []
         retrieval_ms: Optional[float] = None
-        agentic_result: Optional[Tuple[str, Dict[str, int]]] = None
+        agentic_params: Optional[Dict[str, Any]] = None
         eff_temp = temperature if temperature is not None else agent.temperature
         eff_max_tokens = max_tokens if max_tokens is not None else agent.max_tokens
 
         if agentic and eff_use_kb and target_kbs:
-            t_ag = time.perf_counter()
             base_msgs = self._build_llm_messages(
                 system_prompt=agent.system_prompt,
                 query=query,
@@ -670,23 +711,14 @@ class RAGService:
                 context_sections=[],
                 use_knowledge_base=False,
             )
-            ag_text, chunks, ag_usage = await self.agent_runner.run(
-                session,
-                agent=agent,
-                target_kbs=target_kbs,
-                provider=self.providers.get(chosen_provider),
-                model=chosen_model,
-                messages=base_msgs,
-                filters=eff_filters,
-                search_mode=search_mode,
-                temperature=eff_temp,
-                max_tokens=eff_max_tokens,
-                max_steps=max_agent_steps,
-            )
-            retrieval_ms = round((time.perf_counter() - t_ag) * 1000, 2)
-            _, sources = self._build_context_and_sources(chunks)
-            agentic_result = (ag_text, ag_usage)
             llm_messages = base_msgs
+            agentic_params = {
+                "agent": agent,
+                "target_kbs": target_kbs,
+                "filters": eff_filters,
+                "search_mode": search_mode,
+                "max_steps": max_agent_steps,
+            }
         else:
             if eff_use_kb and target_kbs:
                 t_ret = time.perf_counter()
@@ -711,13 +743,15 @@ class RAGService:
                 retrieval_ms = round((time.perf_counter() - t_ret) * 1000, 2)
                 context_sections, sources = self._build_context_and_sources(chunks)
 
-            llm_messages = self._build_llm_messages(
+            llm_messages, kept_sections = self._build_llm_messages_with_count(
                 system_prompt=agent.system_prompt,
                 query=query,
                 history=history,
                 context_sections=context_sections,
                 use_knowledge_base=eff_use_kb and bool(target_kbs),
             )
+            if eff_use_kb and target_kbs and kept_sections < len(sources):
+                sources = sources[:kept_sections]
 
         return _PreparedTurn(
             knowledge_base_id=scoped_kb_id,
@@ -734,7 +768,7 @@ class RAGService:
             is_new_conversation=is_new_conv,
             scoped_kb_id=scoped_kb_id,
             retrieval_ms=retrieval_ms,
-            agentic_result=agentic_result,
+            agentic_params=agentic_params,
         )
 
     async def _execute_chat(
@@ -749,33 +783,58 @@ class RAGService:
             prepared.agent_id,
             len(prepared.sources),
         )
+        await emit_callback(
+            self.callback_handler,
+            "on_llm_start",
+            provider=prepared.llm_provider,
+            model=prepared.llm_model,
+            message_count=len(prepared.llm_messages),
+        )
         t_llm = time.perf_counter()
-        if prepared.agentic_result is not None:
-            assistant_text, usage = prepared.agentic_result
-            llm_ms = prepared.retrieval_ms or 0.0
-        else:
+        try:
+            if prepared.agentic_params is not None:
+                ap = prepared.agentic_params
+                assistant_text, chunks, usage = await self.agent_runner.run(
+                    session,
+                    agent=ap["agent"],
+                    target_kbs=ap["target_kbs"],
+                    provider=provider,
+                    model=prepared.llm_model,
+                    messages=prepared.llm_messages,
+                    filters=ap["filters"],
+                    search_mode=ap["search_mode"],
+                    temperature=prepared.temperature,
+                    max_tokens=prepared.max_tokens,
+                    max_steps=ap["max_steps"],
+                    max_context_tokens=self.config.max_context_tokens,
+                )
+                _, prepared.sources = self._build_context_and_sources(chunks)
+            else:
+                assistant_text, usage = await provider.chat_complete(
+                    model=prepared.llm_model,
+                    messages=prepared.llm_messages,
+                    max_tokens=prepared.max_tokens,
+                    temperature=prepared.temperature,
+                )
+        except Exception as exc:
             await emit_callback(
                 self.callback_handler,
-                "on_llm_start",
+                "on_llm_error",
                 provider=prepared.llm_provider,
                 model=prepared.llm_model,
-                message_count=len(prepared.llm_messages),
+                error=exc,
             )
-            assistant_text, usage = await provider.chat_complete(
-                model=prepared.llm_model,
-                messages=prepared.llm_messages,
-                max_tokens=prepared.max_tokens,
-                temperature=prepared.temperature,
-            )
-            llm_ms = round((time.perf_counter() - t_llm) * 1000, 2)
-            await emit_callback(
-                self.callback_handler,
-                "on_llm_end",
-                provider=prepared.llm_provider,
-                model=prepared.llm_model,
-                usage=usage,
-                latency_ms=llm_ms,
-            )
+            raise
+
+        llm_ms = round((time.perf_counter() - t_llm) * 1000, 2)
+        await emit_callback(
+            self.callback_handler,
+            "on_llm_end",
+            provider=prepared.llm_provider,
+            model=prepared.llm_model,
+            usage=usage,
+            latency_ms=llm_ms,
+        )
         logger.debug(
             "Completed chat turn (conv=%s, usage=%s)",
             prepared.conversation_id,
@@ -783,7 +842,7 @@ class RAGService:
         )
 
         latency_ms: Dict[str, float] = {"llm_ms": llm_ms}
-        if prepared.retrieval_ms is not None and prepared.agentic_result is None:
+        if prepared.retrieval_ms is not None:
             latency_ms["retrieval_ms"] = prepared.retrieval_ms
         latency_ms["total_ms"] = round(
             llm_ms + (latency_ms.get("retrieval_ms") or 0.0), 2
@@ -828,50 +887,76 @@ class RAGService:
         )
         collected: List[str] = []
         usage: Optional[Dict[str, int]] = None
+        await emit_callback(
+            self.callback_handler,
+            "on_llm_start",
+            provider=prepared.llm_provider,
+            model=prepared.llm_model,
+            message_count=len(prepared.llm_messages),
+        )
         t_start = time.perf_counter()
         ttft_ms: Optional[float] = None
 
-        if prepared.agentic_result is not None:
-            full_text, usage = prepared.agentic_result
-            if full_text:
-                ttft_ms = prepared.retrieval_ms or 0.0
-                yield ChatStreamChunk(
-                    delta=full_text,
-                    conversation_id=prepared.conversation_id,
-                    knowledge_base_id=prepared.knowledge_base_id,
-                    knowledge_base_ids=prepared.knowledge_base_ids,
-                    agent_id=prepared.agent_id,
-                    done=False,
-                )
-        else:
-            await emit_callback(
-                self.callback_handler,
-                "on_llm_start",
-                provider=prepared.llm_provider,
-                model=prepared.llm_model,
-                message_count=len(prepared.llm_messages),
-            )
-            async for delta, chunk_usage in provider.chat_stream(
-                model=prepared.llm_model,
-                messages=prepared.llm_messages,
-                temperature=prepared.temperature,
-                max_tokens=prepared.max_tokens,
-            ):
-                if chunk_usage is not None:
-                    usage = chunk_usage
-                if delta:
-                    if ttft_ms is None:
-                        ttft_ms = round((time.perf_counter() - t_start) * 1000, 2)
-                    collected.append(delta)
+        try:
+            if prepared.agentic_params is not None:
+                ap = prepared.agentic_params
+                async with self.database.session() as ag_session:
+                    full_text, chunks, usage = await self.agent_runner.run(
+                        ag_session,
+                        agent=ap["agent"],
+                        target_kbs=ap["target_kbs"],
+                        provider=provider,
+                        model=prepared.llm_model,
+                        messages=prepared.llm_messages,
+                        filters=ap["filters"],
+                        search_mode=ap["search_mode"],
+                        temperature=prepared.temperature,
+                        max_tokens=prepared.max_tokens,
+                        max_steps=ap["max_steps"],
+                        max_context_tokens=self.config.max_context_tokens,
+                    )
+                _, prepared.sources = self._build_context_and_sources(chunks)
+                if full_text:
+                    ttft_ms = round((time.perf_counter() - t_start) * 1000, 2)
                     yield ChatStreamChunk(
-                        delta=delta,
+                        delta=full_text,
                         conversation_id=prepared.conversation_id,
                         knowledge_base_id=prepared.knowledge_base_id,
                         knowledge_base_ids=prepared.knowledge_base_ids,
                         agent_id=prepared.agent_id,
                         done=False,
                     )
-            full_text = "".join(collected)
+            else:
+                async for delta, chunk_usage in provider.chat_stream(
+                    model=prepared.llm_model,
+                    messages=prepared.llm_messages,
+                    temperature=prepared.temperature,
+                    max_tokens=prepared.max_tokens,
+                ):
+                    if chunk_usage is not None:
+                        usage = chunk_usage
+                    if delta:
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - t_start) * 1000, 2)
+                        collected.append(delta)
+                        yield ChatStreamChunk(
+                            delta=delta,
+                            conversation_id=prepared.conversation_id,
+                            knowledge_base_id=prepared.knowledge_base_id,
+                            knowledge_base_ids=prepared.knowledge_base_ids,
+                            agent_id=prepared.agent_id,
+                            done=False,
+                        )
+                full_text = "".join(collected)
+        except Exception as exc:
+            await emit_callback(
+                self.callback_handler,
+                "on_llm_error",
+                provider=prepared.llm_provider,
+                model=prepared.llm_model,
+                error=exc,
+            )
+            raise
 
         llm_ms = round((time.perf_counter() - t_start) * 1000, 2)
         await emit_callback(
@@ -885,7 +970,7 @@ class RAGService:
         latency_ms: Dict[str, float] = {"llm_ms": llm_ms}
         if ttft_ms is not None:
             latency_ms["ttft_ms"] = ttft_ms
-        if prepared.retrieval_ms is not None and prepared.agentic_result is None:
+        if prepared.retrieval_ms is not None:
             latency_ms["retrieval_ms"] = prepared.retrieval_ms
         latency_ms["total_ms"] = round(
             llm_ms + (latency_ms.get("retrieval_ms") or 0.0), 2
@@ -906,6 +991,13 @@ class RAGService:
                     agent_id=prepared.agent_id,
                     title=prepared.user_query[:80],
                 )
+                prepared.is_new_conversation = False
+            else:
+                existing_conv = await self.conv_repo.get(session, prepared.conversation_id)
+                if existing_conv is None:
+                    raise NotFoundError(
+                        f"Conversation '{prepared.conversation_id}' was deleted during streaming"
+                    )
             if prepared.user_query:
                 await self.conv_repo.add_message(
                     session,
@@ -913,6 +1005,7 @@ class RAGService:
                     role="user",
                     content=prepared.user_query,
                 )
+                prepared.user_query = ""
             await self.conv_repo.add_message(
                 session,
                 conversation_id=prepared.conversation_id,
@@ -956,6 +1049,8 @@ class RAGService:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -978,6 +1073,8 @@ class RAGService:
                 rerank=rerank,
                 expand_neighbors=expand_neighbors,
                 rewrite_query=rewrite_query,
+                agentic=agentic,
+                max_agent_steps=max_agent_steps,
                 llm_provider=llm_provider,
                 llm_model=llm_model,
                 max_tokens=max_tokens,
@@ -1021,6 +1118,8 @@ class RAGService:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -1042,6 +1141,8 @@ class RAGService:
                 rerank=rerank,
                 expand_neighbors=expand_neighbors,
                 rewrite_query=rewrite_query,
+                agentic=agentic,
+                max_agent_steps=max_agent_steps,
                 llm_provider=llm_provider,
                 llm_model=llm_model,
                 max_tokens=max_tokens,
@@ -1144,6 +1245,8 @@ class RAGService:
         rerank: Optional[bool] = None,
         expand_neighbors: int = 0,
         rewrite_query: Optional[bool] = None,
+        agentic: bool = False,
+        max_agent_steps: int = 4,
         llm_provider: Optional[str] = None,
         llm_model: Optional[str] = None,
         max_tokens: Optional[int] = None,
@@ -1164,6 +1267,8 @@ class RAGService:
             rerank=rerank,
             expand_neighbors=expand_neighbors,
             rewrite_query=rewrite_query,
+            agentic=agentic,
+            max_agent_steps=max_agent_steps,
             llm_provider=llm_provider,
             llm_model=llm_model,
             max_tokens=max_tokens,

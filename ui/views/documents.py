@@ -38,6 +38,8 @@ def _upload_files_to_kb(
     metadata_text: str,
     async_process: bool,
     deduplicate: bool,
+    ocr_strategy: str = "none",
+    vision_extraction: bool = False,
 ) -> bool:
     parsed_meta, meta_err = parse_json_object(metadata_text)
     if meta_err:
@@ -49,6 +51,10 @@ def _upload_files_to_kb(
         form_data["chunking_strategy"] = chunking_strategy
     if parsed_meta is not None:
         form_data["metadata"] = json.dumps(parsed_meta)
+    if ocr_strategy != "none":
+        form_data["ocr_strategy"] = ocr_strategy
+    if vision_extraction:
+        form_data["vision_extraction"] = "true"
 
     with st.spinner(f"Ingesting {len(files_payload)} document(s)..."):
         res = api_request(
@@ -210,6 +216,18 @@ def render_documents_view(
                     placeholder='{"team": "platform", "source": "handbook"}',
                     key="upload_meta_opt",
                 )
+                o1, o2 = st.columns(2)
+                up_ocr = o1.selectbox(
+                    "OCR Strategy (PDF/Image)",
+                    options=["none", "auto", "always"],
+                    index=0,
+                    key="upload_ocr_opt",
+                )
+                up_vision = o2.toggle(
+                    "Vision LLM fallback",
+                    value=False,
+                    key="upload_vision_opt",
+                )
 
             if st.button(
                 f"Upload & Index{f' ({len(uploads)})' if uploads else ''}",
@@ -233,6 +251,8 @@ def render_documents_view(
                     metadata_text=up_meta,
                     async_process=up_async,
                     deduplicate=up_dedup,
+                    ocr_strategy=up_ocr,
+                    vision_extraction=up_vision,
                 ):
                     st.rerun()
 

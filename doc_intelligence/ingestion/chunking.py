@@ -190,20 +190,50 @@ class Chunker:
                         )
                 return segments
 
-        # Hard character slice when a single token exceeds max_len
-        step = max_len * 4 if self.size_unit == "tokens" else max_len
-        return [
-            (stripped[i : i + step], "" if i > 0 else default_sep)
-            for i in range(0, len(stripped), step)
-        ]
+        # Hard slice when a single unbroken token exceeds max_len
+        if self.size_unit == "tokens" and self._tiktoken_enc is not None:
+            tok_ids = self._tiktoken_enc.encode(stripped)
+            pieces: List[Tuple[str, str]] = []
+            for idx, start in enumerate(range(0, len(tok_ids), max_len)):
+                piece = self._tiktoken_enc.decode(tok_ids[start : start + max_len])
+                if piece:
+                    pieces.append((piece, " " if idx > 0 else default_sep))
+            if pieces:
+                return pieces
+
+        slices: List[Tuple[str, str]] = []
+        pos = 0
+        total = len(stripped)
+        while pos < total:
+            lo = 1
+            hi = min(total - pos, max_len if self.size_unit == "chars" else max_len * 4)
+            if self._measure(stripped[pos : pos + hi]) <= max_len:
+                end = pos + hi
+            else:
+                best = 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if self._measure(stripped[pos : pos + mid]) <= max_len:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                end = pos + best
+            slices.append((stripped[pos:end], " " if pos > 0 else default_sep))
+            pos = end
+        return slices
 
     def _build_overlap_tail(self, chunk_text: str, target_overlap: int) -> str:
         """Select trailing complete sentences or lines up to target_overlap units."""
         if target_overlap <= 0 or not chunk_text:
             return ""
+        stripped = chunk_text.strip()
+        # Avoid carving half-closed code fences into overlap prefixes
+        if stripped.count("```") % 2 != 0 or stripped.endswith("```"):
+            return ""
         sentences = [
             s.strip()
-            for s in re.split(r"(?<=[.!?\n])\s+", chunk_text.strip())
+            for s in re.split(r"(?<=[.!?])\s+|\n+", stripped)
             if s and s.strip()
         ]
         if len(sentences) > 1:
@@ -219,9 +249,11 @@ class Chunker:
                 else:
                     break
             if picked:
-                return " ".join(reversed(picked)).strip()
+                candidate = " ".join(reversed(picked)).strip()
+                if "```" not in candidate:
+                    return candidate
 
-        words = chunk_text.split()
+        words = stripped.split()
         if len(words) > 1:
             picked_w: List[str] = []
             acc_w = 0
@@ -235,7 +267,9 @@ class Chunker:
                 else:
                     break
             if picked_w:
-                return " ".join(reversed(picked_w)).strip()
+                candidate_w = " ".join(reversed(picked_w)).strip()
+                if "```" not in candidate_w:
+                    return candidate_w
 
         return ""
 
@@ -257,6 +291,7 @@ class Chunker:
         atoms = self._split_atomic(cleaned, target_size)
         chunks: List[str] = []
         current_parts: List[Tuple[str, str]] = []
+        current_core_start = 0
         current_text = ""
 
         def _join(parts: List[Tuple[str, str]]) -> str:
@@ -269,6 +304,7 @@ class Chunker:
             return "".join(out).strip()
 
         for atom, sep in atoms:
+            eff_sep = sep if sep else " "
             candidate = (
                 f"{current_text}{sep}{atom}" if current_parts else atom
             )
@@ -279,12 +315,14 @@ class Chunker:
 
                 tail = self._build_overlap_tail(chunk_text, target_overlap)
                 if tail:
-                    with_tail = f"{tail}{sep}{atom}"
+                    with_tail = f"{tail}{eff_sep}{atom}"
                     if self._measure(with_tail) <= target_size:
-                        current_parts = [(tail, "\n\n"), (atom, sep)]
+                        current_parts = [(tail, "\n\n"), (atom, eff_sep)]
+                        current_core_start = 1
                         current_text = with_tail
                         continue
                 current_parts = [(atom, "\n\n")]
+                current_core_start = 0
                 current_text = atom
             else:
                 current_parts.append((atom, sep))
@@ -292,14 +330,16 @@ class Chunker:
 
         if current_parts:
             final_chunk = _join(current_parts)
+            core_only = _join(current_parts[current_core_start:])
             if final_chunk:
                 if (
                     chunks
+                    and core_only
                     and self._measure(final_chunk) < self.min_chunk_size
-                    and self._measure(f"{chunks[-1]}\n\n{final_chunk}")
+                    and self._measure(f"{chunks[-1]}\n\n{core_only}")
                     <= int(target_size * 1.25)
                 ):
-                    chunks[-1] = f"{chunks[-1]}\n\n{final_chunk}"
+                    chunks[-1] = f"{chunks[-1]}\n\n{core_only}"
                 else:
                     chunks.append(final_chunk)
 
@@ -388,9 +428,14 @@ class Chunker:
         if not text or not text.strip():
             return []
 
+        llm_window = (
+            max(3000, self.chunk_size * 2)
+            if self.size_unit == "tokens"
+            else max(_MAX_LLM_WINDOW_CHARS, self.chunk_size * 2)
+        )
         windows = self.chunk_recursive(
             text,
-            max_size=max(_MAX_LLM_WINDOW_CHARS, self.chunk_size * 2),
+            max_size=llm_window,
             overlap=self.chunk_overlap,
         )
         provider, model_name, owns_provider = self._resolve_provider_and_model()
@@ -432,7 +477,7 @@ class Chunker:
 
         chunks: List[Tuple[str, Dict[str, Any]]] = []
         cur_items: List[Tuple[str, Optional[int], Optional[str], str]] = []
-        cur_len = 0
+        cur_has_overlap = False
 
         def _flush(items: List[Tuple[str, Optional[int], Optional[str], str]]) -> None:
             combined = "\n\n".join(it[0] for it in items).strip()
@@ -454,48 +499,56 @@ class Chunker:
 
         for unit in atomic_units:
             u_text, u_page, u_sec, u_type = unit
-            u_len = self._measure(u_text)
-            sep_len = 2 if cur_items else 0
-
-            # Flush when full, OR when transitioning to a new top-level heading/page if chunk is substantial
             cur_has_only_heading = (
                 len(cur_items) == 1 and cur_items[0][3] == "heading"
             )
-            would_exceed = bool(cur_items) and (cur_len + sep_len + u_len > self.chunk_size)
+            cur_combined_len = (
+                self._measure("\n\n".join(it[0] for it in cur_items)) if cur_items else 0
+            )
+            cand_len = (
+                self._measure("\n\n".join([it[0] for it in cur_items] + [u_text]))
+                if cur_items
+                else self._measure(u_text)
+            )
+            would_exceed = bool(cur_items) and (cand_len > self.chunk_size)
             section_changed = (
                 bool(cur_items)
                 and not cur_has_only_heading
                 and u_type == "heading"
-                and cur_len >= self.min_chunk_size
+                and cur_combined_len >= self.min_chunk_size
             )
 
             if would_exceed or section_changed:
+                prev_page = cur_items[-1][1]
+                prev_sec = cur_items[-1][2]
                 _flush(cur_items)
                 prev_text = chunks[-1][0]
                 tail = self._build_overlap_tail(prev_text, self.chunk_overlap)
-                # Keep overlap only if same page or plain prose
+                same_context = (prev_page == u_page) and (prev_sec == u_sec)
                 if (
                     tail
-                    and u_type not in ("heading", "table")
+                    and same_context
+                    and u_type not in ("heading", "table", "code")
                     and self._measure(f"{tail}\n\n{u_text}") <= self.chunk_size
                 ):
-                    cur_items = [(tail, u_page, u_sec, "text"), unit]
-                    cur_len = self._measure(f"{tail}\n\n{u_text}")
+                    cur_items = [(tail, prev_page, prev_sec, "text"), unit]
+                    cur_has_overlap = True
                 else:
                     cur_items = [unit]
-                    cur_len = u_len
+                    cur_has_overlap = False
             else:
                 cur_items.append(unit)
-                cur_len += sep_len + u_len
 
         if cur_items:
+            core_items = cur_items[1:] if cur_has_overlap and len(cur_items) > 1 else cur_items
+            core_text = "\n\n".join(it[0] for it in core_items).strip()
             _flush(cur_items)
-            if len(chunks) >= 2:
+            if len(chunks) >= 2 and core_text:
                 last_text, last_prov = chunks[-1]
                 prev_text, prev_prov = chunks[-2]
                 if (
                     self._measure(last_text) < self.min_chunk_size
-                    and self._measure(f"{prev_text}\n\n{last_text}")
+                    and self._measure(f"{prev_text}\n\n{core_text}")
                     <= int(self.chunk_size * 1.25)
                 ):
                     merged_prov = dict(prev_prov)
@@ -507,7 +560,14 @@ class Chunker:
                         merged_prov["page_number"] = pages[0]
                         if len(pages) > 1:
                             merged_prov["page_numbers"] = pages
-                    chunks[-2] = (f"{prev_text}\n\n{last_text}", merged_prov)
+                    if "section_path" not in merged_prov and "section_path" in last_prov:
+                        merged_prov["section_path"] = last_prov["section_path"]
+                    if last_prov.get("block_types") or prev_prov.get("block_types"):
+                        merged_prov["block_types"] = sorted(
+                            set(prev_prov.get("block_types") or [])
+                            | set(last_prov.get("block_types") or [])
+                        )
+                    chunks[-2] = (f"{prev_text}\n\n{core_text}", merged_prov)
                     chunks.pop()
 
         return chunks
@@ -527,18 +587,23 @@ class Chunker:
         if chosen_strategy not in ("recursive", "llm"):
             raise ValidationError("strategy must be 'recursive' or 'llm'")
 
+        eff_text = (
+            text
+            if (text and text.strip())
+            else "\n\n".join(b.text for b in (blocks or []) if b.text and b.text.strip())
+        )
         is_md = bool(
             metadata and metadata.get("file_type") in ("md", "markdown")
-        ) or self.is_markdown(text)
+        ) or self.is_markdown(eff_text)
 
         chunk_entries: List[Tuple[str, Dict[str, Any]]]
         if chosen_strategy == "llm":
-            llm_chunks = await self.chunk_llm(text)
+            llm_chunks = await self.chunk_llm(eff_text)
             chunk_entries = [(c, {}) for c in llm_chunks]
         elif blocks:
             chunk_entries = self._chunk_blocks_recursive(blocks)
         else:
-            rec_chunks = self.chunk_recursive(text)
+            rec_chunks = self.chunk_recursive(eff_text)
             chunk_entries = [(c, {}) for c in rec_chunks]
 
         logger.debug(

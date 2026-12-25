@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,15 @@ class CallbackHandler:
     ) -> Any:
         return None
 
+    def on_llm_error(
+        self,
+        *,
+        provider: str,
+        model: str,
+        error: Exception,
+    ) -> Any:
+        return None
+
     def on_ingestion_end(
         self,
         *,
@@ -63,11 +72,16 @@ async def emit_callback(
     if handler is None:
         return
     fn: Optional[Callable[..., Any]] = getattr(handler, method_name, None)
-    if fn is None:
+    if not callable(fn):
         return
     try:
         res = fn(**kwargs)
         if inspect.isawaitable(res):
             await res
     except Exception as exc:
-        logger.warning("Callback '%s' raised and was ignored: %s", method_name, exc)
+        logger.warning(
+            "Callback '%s' raised and was ignored: %s",
+            method_name,
+            exc,
+            exc_info=True,
+        )

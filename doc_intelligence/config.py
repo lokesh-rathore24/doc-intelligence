@@ -20,9 +20,17 @@ load_dotenv()
 
 
 def _parse_bool(value: Optional[str], default: bool) -> bool:
-    if value is None:
+    if value is None or not value.strip():
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_str(name: str) -> Optional[str]:
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped if stripped else None
 
 
 class DocIntelligenceConfig(BaseModel):
@@ -86,11 +94,11 @@ class DocIntelligenceConfig(BaseModel):
         default="openai",
         description="Default chat/chunking LLM provider (e.g. 'openai', 'gemini', 'anthropic', or custom).",
     )
-    default_embedding_model: str = Field(
+    default_embedding_model: Optional[str] = Field(
         default="text-embedding-3-small",
         description="Default embedding model for new knowledge bases.",
     )
-    default_llm_model: str = Field(
+    default_llm_model: Optional[str] = Field(
         default="gpt-4o-mini",
         description="Default chat LLM model for new knowledge bases.",
     )
@@ -171,24 +179,31 @@ class DocIntelligenceConfig(BaseModel):
 
     @model_validator(mode="after")
     def _align_provider_default_models(self) -> "DocIntelligenceConfig":
-        if (
-            "default_llm_model" not in self.model_fields_set
-            and self.default_llm_provider in DEFAULT_LLM_MODELS
-        ):
-            self.default_llm_model = DEFAULT_LLM_MODELS[self.default_llm_provider]
-        if (
-            "default_embedding_model" not in self.model_fields_set
-            and self.default_embedding_provider in DEFAULT_EMBEDDING_MODELS
-        ):
-            self.default_embedding_model = DEFAULT_EMBEDDING_MODELS[
-                self.default_embedding_provider
-            ]
+        if self.default_embedding_provider == "anthropic":
+            raise ConfigurationError(
+                "Anthropic does not provide an embeddings API; default_embedding_provider must be 'openai', 'gemini', or a custom embedding provider"
+            )
+        if self.default_chunk_overlap >= self.default_chunk_size:
+            raise ValueError("default_chunk_overlap must be less than default_chunk_size")
+
+        if "default_llm_model" not in self.model_fields_set:
+            if self.default_llm_provider in DEFAULT_LLM_MODELS:
+                self.default_llm_model = DEFAULT_LLM_MODELS[self.default_llm_provider]
+            else:
+                self.default_llm_model = None
+        if "default_embedding_model" not in self.model_fields_set:
+            if self.default_embedding_provider in DEFAULT_EMBEDDING_MODELS:
+                self.default_embedding_model = DEFAULT_EMBEDDING_MODELS[
+                    self.default_embedding_provider
+                ]
+            else:
+                self.default_embedding_model = None
         return self
 
     @classmethod
     def from_env(cls, **overrides) -> "DocIntelligenceConfig":
         """Build configuration from environment variables with optional keyword overrides."""
-        raw_engine_opts = os.getenv("DOC_INTEL_ENGINE_OPTIONS")
+        raw_engine_opts = _env_str("DOC_INTEL_ENGINE_OPTIONS")
         parsed_engine_opts: Optional[Dict[str, Any]] = None
         if raw_engine_opts:
             try:
@@ -203,45 +218,51 @@ class DocIntelligenceConfig(BaseModel):
                 )
             parsed_engine_opts = loaded
 
-        env_llm_model = os.getenv("DEFAULT_LLM_MODEL")
-        env_emb_model = os.getenv("DEFAULT_EMBEDDING_MODEL")
-        env_llm_provider = os.getenv("DEFAULT_LLM_PROVIDER") or infer_provider_from_model(
+        env_llm_model = _env_str("DEFAULT_LLM_MODEL")
+        env_emb_model = _env_str("DEFAULT_EMBEDDING_MODEL")
+        env_llm_provider = _env_str("DEFAULT_LLM_PROVIDER") or infer_provider_from_model(
             env_llm_model
         )
-        env_emb_provider = os.getenv(
+        env_emb_provider = _env_str(
             "DEFAULT_EMBEDDING_PROVIDER"
         ) or infer_provider_from_model(env_emb_model)
 
+        env_log_fmt = _env_str("LOG_FORMAT")
         env_values: Dict[str, Any] = {
-            "database_url": os.getenv(
-                "DATABASE_URL", "sqlite+aiosqlite:///./rag_pipeline.db"
-            ),
-            "database_schema": os.getenv("DOC_INTEL_DB_SCHEMA"),
+            "database_url": _env_str("DATABASE_URL")
+            or "sqlite+aiosqlite:///./rag_pipeline.db",
+            "database_schema": _env_str("DOC_INTEL_DB_SCHEMA"),
             "database_engine_options": parsed_engine_opts,
             "auto_create_tables": _parse_bool(
                 os.getenv("DOC_INTEL_AUTO_CREATE_TABLES"), True
             ),
-            "storage_dir": os.getenv("DOC_INTEL_STORAGE_DIR", "./data/uploads"),
-            "openai_api_key": os.getenv("OPENAI_API_KEY"),
-            "openai_base_url": os.getenv("OPENAI_BASE_URL"),
-            "gemini_api_key": os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
-            "gemini_base_url": os.getenv("GEMINI_BASE_URL"),
-            "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY"),
-            "anthropic_base_url": os.getenv("ANTHROPIC_BASE_URL"),
+            "openai_api_key": _env_str("OPENAI_API_KEY"),
+            "openai_base_url": _env_str("OPENAI_BASE_URL"),
+            "gemini_api_key": _env_str("GEMINI_API_KEY") or _env_str("GOOGLE_API_KEY"),
+            "gemini_base_url": _env_str("GEMINI_BASE_URL"),
+            "anthropic_api_key": _env_str("ANTHROPIC_API_KEY"),
+            "anthropic_base_url": _env_str("ANTHROPIC_BASE_URL"),
             "default_embedding_provider": env_emb_provider,
             "default_llm_provider": env_llm_provider,
             "default_embedding_model": env_emb_model,
             "default_llm_model": env_llm_model,
-            "default_chunking_strategy": os.getenv(
-                "DEFAULT_CHUNKING_STRATEGY", "recursive"
-            ),
-            "log_level": os.getenv("LOG_LEVEL", "INFO"),
-            "log_format": os.getenv("LOG_FORMAT", "text").lower(),
+            "default_chunking_strategy": _env_str("DEFAULT_CHUNKING_STRATEGY")
+            or "recursive",
+            "log_level": _env_str("LOG_LEVEL") or "INFO",
+            "log_format": env_log_fmt.lower() if env_log_fmt else "text",
             "allow_legacy_pickle_vectors": _parse_bool(
                 os.getenv("DOC_INTEL_ALLOW_LEGACY_PICKLE_VECTORS"), False
             ),
         }
         cleaned = {k: v for k, v in env_values.items() if v is not None}
+
+        raw_storage = os.getenv("DOC_INTEL_STORAGE_DIR")
+        if raw_storage is not None:
+            stripped_storage = raw_storage.strip()
+            if stripped_storage.lower() in ("none", "null", ""):
+                cleaned["storage_dir"] = None
+            else:
+                cleaned["storage_dir"] = stripped_storage
 
         raw_max_upload = os.getenv("DOC_INTEL_MAX_UPLOAD_BYTES")
         if raw_max_upload is not None:
@@ -279,7 +300,7 @@ class DocIntelligenceConfig(BaseModel):
                     )
                 cleaned["vector_cache_max_kbs"] = parsed_max
 
-        cleaned.update({k: v for k, v in overrides.items() if v is not None})
+        cleaned.update(overrides)
         return cls(**cleaned)
 
     def resolve_api_key(self) -> Optional[str]:
@@ -309,13 +330,14 @@ class DocIntelligenceConfig(BaseModel):
         **overrides,
     ) -> "DocIntelligenceConfig":
         """Build a zero-API-key configuration targeting a local Ollama server."""
-        return cls(
-            database_url=database_url,
-            openai_api_key="ollama",
-            openai_base_url=base_url,
-            default_llm_provider="openai",
-            default_llm_model=llm_model,
-            default_embedding_provider="openai",
-            default_embedding_model=embedding_model,
-            **overrides,
-        )
+        params: Dict[str, Any] = {
+            "database_url": database_url,
+            "openai_api_key": "ollama",
+            "openai_base_url": base_url,
+            "default_llm_provider": "openai",
+            "default_llm_model": llm_model,
+            "default_embedding_provider": "openai",
+            "default_embedding_model": embedding_model,
+        }
+        params.update(overrides)
+        return cls(**params)

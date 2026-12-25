@@ -90,7 +90,7 @@ Data Flows
    b. If `deduplicate=true` and hash matches an existing `ready` doc in the KB, return it.
    c. Save raw bytes via `LocalFileStorage`, create `documents` row (`status="pending"`).
       (With `async_process=true`, API returns immediately and runs step d-g in `BackgroundTasks`.)
-   d. Mark `status="processing"`; extract text (`pdfplumber`/PyPDF2, text, HTML, DOCX).
+   d. Mark `status="processing"`; extract text (`pdfplumber`/`pypdfium2`, text, HTML, DOCX).
    e. Chunk text via `Chunker` (`recursive` default, or windowed `llm` via `ProviderRegistry`).
    f. Batch-embed chunks via `EmbeddingService` using the KB's `(embedding_provider, embedding_model)`.
    g. Store chunks + pickled `float32` vectors via `BaseVectorStore.add_embeddings`; mark `status="ready"`

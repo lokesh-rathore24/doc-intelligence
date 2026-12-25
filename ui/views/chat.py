@@ -94,25 +94,40 @@ def _render_parameters_popover(
         if st.session_state.chat_use_kb:
             st.divider()
             st.markdown("**Retrieval Tuning**")
-            st.slider("Max retrieved chunks (limit)", 1, 50, step=1, key="chat_limit")
+            st.session_state.chat_limit = int(min(100, max(1, st.session_state.chat_limit)))
+            st.session_state.chat_max_per_doc = int(
+                min(50, max(1, st.session_state.chat_max_per_doc))
+            )
+            st.slider("Max retrieved chunks (limit)", 1, 100, step=1, key="chat_limit")
             r1, r2 = st.columns(2)
             r1.slider(
                 "Min similarity score", 0.0, 1.0, step=0.05, key="chat_min_score"
             )
             r2.number_input(
-                "Max chunks / doc", min_value=1, max_value=20, step=1, key="chat_max_per_doc"
+                "Max chunks / doc", min_value=1, max_value=50, step=1, key="chat_max_per_doc"
             )
 
-            if mode == "Knowledge Base" and docs_in_kb:
-                doc_map = {d["id"]: d["filename"] for d in docs_in_kb}
-                st.multiselect(
-                    "Restrict to documents (optional)",
-                    options=list(doc_map.keys()),
-                    format_func=lambda did: doc_map.get(did, did),
-                    key="chat_doc_filter",
-                )
+            if mode == "Knowledge Base":
+                valid_doc_ids = {d["id"] for d in docs_in_kb}
+                if st.session_state.chat_doc_filter:
+                    st.session_state.chat_doc_filter = [
+                        did for did in st.session_state.chat_doc_filter if did in valid_doc_ids
+                    ]
+                if docs_in_kb:
+                    doc_map = {d["id"]: d["filename"] for d in docs_in_kb}
+                    st.multiselect(
+                        "Restrict to documents (optional)",
+                        options=list(doc_map.keys()),
+                        format_func=lambda did: doc_map.get(did, did),
+                        key="chat_doc_filter",
+                    )
             elif mode == "Agent" and active_agent:
                 attached_kbs = active_agent.get("knowledge_base_ids", [])
+                if (
+                    len(attached_kbs) <= 1
+                    or st.session_state.chat_agent_scope_kb not in attached_kbs
+                ):
+                    st.session_state.chat_agent_scope_kb = None
                 if len(attached_kbs) > 1:
                     scope_opts = [None] + attached_kbs
                     st.selectbox(
@@ -131,7 +146,7 @@ def _render_parameters_popover(
         o1, o2 = st.columns(2)
         o1.selectbox(
             "Provider",
-            options=["Default", "openai", "gemini"],
+            options=["Default", "openai", "gemini", "anthropic"],
             key="chat_override_provider",
         )
         o2.number_input(
@@ -420,9 +435,17 @@ def render_chat_view(
     }
 
     if mode == "Knowledge Base" and use_kb and st.session_state.chat_doc_filter:
-        payload["filters"] = {"document_ids": list(st.session_state.chat_doc_filter)}
-    if mode == "Agent" and use_kb and st.session_state.chat_agent_scope_kb:
-        payload["knowledge_base_id"] = st.session_state.chat_agent_scope_kb
+        valid_ids = {d["id"] for d in docs_in_kb}
+        filtered_ids = [did for did in st.session_state.chat_doc_filter if did in valid_ids]
+        if filtered_ids:
+            payload["filters"] = {"document_ids": filtered_ids}
+    if mode == "Agent" and use_kb and active_agent and st.session_state.chat_agent_scope_kb:
+        attached = active_agent.get("knowledge_base_ids", [])
+        if (
+            len(attached) > 1
+            and st.session_state.chat_agent_scope_kb in attached
+        ):
+            payload["knowledge_base_id"] = st.session_state.chat_agent_scope_kb
 
     override_provider = st.session_state.chat_override_provider
     if override_provider and override_provider != "Default":
@@ -450,13 +473,17 @@ def render_chat_view(
                 sources = meta.get("sources") or []
                 usage = meta.get("usage")
                 render_sources(sources, kb_name_by_id=kb_name_by_id, expanded=True)
-                render_usage_footer(usage)
+                msg_provider = payload.get("llm_provider")
+                msg_model = payload.get("llm_model")
+                render_usage_footer(usage, provider=msg_provider, model=msg_model)
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
                         "content": answer,
                         "sources": sources,
                         "usage": usage,
+                        "provider": msg_provider,
+                        "model": msg_model,
                     }
                 )
                 if was_new_conv and st.session_state.conversation_id:
@@ -492,13 +519,17 @@ def render_chat_view(
                 usage = resp.get("usage")
                 st.markdown(answer)
                 render_sources(sources, kb_name_by_id=kb_name_by_id, expanded=True)
-                render_usage_footer(usage)
+                msg_provider = payload.get("llm_provider")
+                msg_model = payload.get("llm_model")
+                render_usage_footer(usage, provider=msg_provider, model=msg_model)
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
                         "content": answer,
                         "sources": sources,
                         "usage": usage,
+                        "provider": msg_provider,
+                        "model": msg_model,
                     }
                 )
                 if was_new_conv and st.session_state.conversation_id:

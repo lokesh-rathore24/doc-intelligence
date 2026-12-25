@@ -42,6 +42,8 @@ class EmbeddingService:
             if provider_registry is None
             else None
         )
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         self.batch_size = batch_size
 
     async def generate_embedding(
@@ -70,9 +72,9 @@ class EmbeddingService:
         if not texts:
             raise ValidationError("Texts list cannot be empty")
 
-        valid_texts = [t.strip() for t in texts if t and t.strip()]
-        if not valid_texts:
-            raise ValidationError("No valid non-empty texts to embed")
+        if any(not t or not t.strip() for t in texts):
+            raise ValidationError("All items in texts must be non-empty strings")
+        valid_texts = [t.strip() for t in texts]
 
         if self._provider_registry is not None:
             pname, target_model = self._provider_registry.resolve_embedding(
@@ -80,8 +82,14 @@ class EmbeddingService:
             )
             backend = self._provider_registry.get(pname)
         else:
-            pname = provider or self.provider
+            pname = (provider or self.provider).strip().lower()
+            if pname != "openai":
+                raise ValidationError(
+                    f"Embedding provider '{pname}' requires a ProviderRegistry"
+                )
             target_model = model or self.model
+            if not target_model:
+                raise ValidationError("Embedding model must be specified")
             backend = self._fallback_openai
 
         logger.debug(

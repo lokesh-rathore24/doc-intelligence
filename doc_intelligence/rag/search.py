@@ -9,8 +9,9 @@ import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.config import DocIntelligenceConfig
-from doc_intelligence.db.models import KnowledgeBase
+from doc_intelligence.db.models import Chunk, Document, KnowledgeBase
 from doc_intelligence.db.vector_store import BaseVectorStore
+from doc_intelligence.utils import chunk_matches_filters
 from doc_intelligence.exceptions import ValidationError
 from doc_intelligence.ingestion.embeddings import EmbeddingService
 from doc_intelligence.rag.hybrid import BM25SearchIndex, reciprocal_rank_fusion
@@ -72,26 +73,80 @@ class SearchService:
         session: AsyncSession,
         rows: List[Dict[str, Any]],
         window: int,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         if window <= 0 or not rows:
             return rows
+
+        doc_ranges: Dict[str, List[Tuple[int, int]]] = {}
+        for row in rows:
+            did = row.get("document_id")
+            cidx = row.get("chunk_index")
+            if did is not None and cidx is not None:
+                c = int(cidx)
+                doc_ranges.setdefault(str(did), []).append((max(0, c - window), c + window))
+
+        if not doc_ranges:
+            return rows
+
+        from sqlalchemy import or_, select
+
+        range_clauses = []
+        for did, bounds in doc_ranges.items():
+            min_idx = min(lo for lo, _ in bounds)
+            max_idx = max(hi for _, hi in bounds)
+            range_clauses.append(
+                (Chunk.document_id == did)
+                & (Chunk.chunk_index >= min_idx)
+                & (Chunk.chunk_index <= max_idx)
+            )
+        stmt = (
+            select(Chunk, Document.filename)
+            .outerjoin(Document, Chunk.document_id == Document.id)
+            .filter(or_(*range_clauses))
+            .order_by(Chunk.document_id, Chunk.chunk_index)
+        )
+        chunks_by_doc: Dict[str, Dict[int, Chunk]] = {}
+        for chk, fname in (await session.execute(stmt)).all():
+            if filters and not chunk_matches_filters(chk, fname, filters):
+                continue
+            chunks_by_doc.setdefault(chk.document_id, {})[chk.chunk_index] = chk
+
         expanded: List[Dict[str, Any]] = []
+        covered_doc_indices: Dict[str, set] = {}
         for row in rows:
             did = row.get("document_id")
             cidx = row.get("chunk_index")
             if did is None or cidx is None:
                 expanded.append(row)
                 continue
-            neighbors = await self.doc_repo.get_neighbor_chunks(
-                session, did, int(cidx), window=window
-            )
+            c = int(cidx)
+            if c in covered_doc_indices.get(str(did), ()):
+                continue
+            lo, hi = max(0, c - window), c + window
+            doc_chunks = chunks_by_doc.get(str(did), {})
+            neighbors = [doc_chunks[i] for i in range(lo, hi + 1) if i in doc_chunks]
             if neighbors:
                 item = dict(row)
                 item["text"] = "\n\n".join(n.text for n in neighbors)
                 meta = dict(item.get("metadata") or {})
                 meta["expanded_chunk_indices"] = [n.chunk_index for n in neighbors]
+                pages = sorted(
+                    {
+                        (n.meta_data or {}).get("page_number")
+                        for n in neighbors
+                        if (n.meta_data or {}).get("page_number") is not None
+                    }
+                )
+                if pages:
+                    meta["page_number"] = pages[0]
+                    if len(pages) > 1:
+                        meta["page_numbers"] = pages
                 item["metadata"] = meta
                 expanded.append(item)
+                covered_doc_indices.setdefault(str(did), set()).update(
+                    n.chunk_index for n in neighbors
+                )
             else:
                 expanded.append(row)
         return expanded
@@ -136,6 +191,7 @@ class SearchService:
             return np.asarray(vec, dtype=np.float32)
 
         raw_results: List[Dict[str, Any]]
+        pre_min_score = 0.0 if (use_rerank and self.reranker is not None) else eff_min_score
         if eff_mode == "vector":
             q_arr = await _get_q_arr()
             raw_results = await self.vector_store.search(
@@ -143,7 +199,7 @@ class SearchService:
                 knowledge_base_id=kb.id,
                 query_embedding=q_arr,
                 limit=cand_limit,
-                min_score=eff_min_score,
+                min_score=pre_min_score,
                 filters=filters,
                 max_per_document=None if use_rerank else max_per_document,
             )
@@ -153,7 +209,7 @@ class SearchService:
                 knowledge_base_id=kb.id,
                 query=query,
                 limit=cand_limit,
-                min_score=eff_min_score,
+                min_score=pre_min_score,
                 filters=filters,
                 max_per_document=None if use_rerank else max_per_document,
             )
@@ -181,30 +237,35 @@ class SearchService:
             vec_hits_kept = [
                 r
                 for r in vec_hits
-                if float(r.get("similarity_score") or 0.0) >= eff_min_score
+                if float(r.get("similarity_score") or 0.0) >= pre_min_score
                 or r["chunk_id"] in lex_ids
             ]
             raw_results = reciprocal_rank_fusion(
                 [vec_hits_kept, lex_hits],
                 limit=cand_limit,
             )
-            if eff_min_score > 0.0:
+            if not (use_rerank and self.reranker is not None) and eff_min_score > 0.0:
                 raw_results = [
                     r
                     for r in raw_results
                     if float(r.get("similarity_score") or 0.0) >= eff_min_score
-                    or r.get("lexical_score", 0.0) > 0.0
                 ]
 
         if use_rerank and self.reranker is not None and raw_results:
             raw_results = await self.reranker.rerank(
                 query, raw_results, top_k=max(eff_limit * 2, eff_limit)
             )
+            if eff_min_score > 0.0:
+                raw_results = [
+                    r
+                    for r in raw_results
+                    if float(r.get("similarity_score") or 0.0) >= eff_min_score
+                ]
 
         capped = _apply_per_doc_cap(raw_results, eff_limit, max_per_document)
         if expand_neighbors > 0:
             capped = await self._expand_neighbor_chunks(
-                session, capped, expand_neighbors
+                session, capped, expand_neighbors, filters=filters
             )
         return capped
 

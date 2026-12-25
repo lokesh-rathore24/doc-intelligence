@@ -48,12 +48,14 @@ from doc_intelligence import (
     AsyncDocIntelligence,
     ConfigurationError,
     ConflictError,
+    DocIntelligenceError,
     ExtractionError,
     NotFoundError,
     ProviderError,
     UnsupportedFileError,
     ValidationError,
 )
+from doc_intelligence.utils import UNSET
 
 logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(verify_api_key)])
@@ -111,7 +113,7 @@ async def _read_upload_bounded(
         buf.extend(chunk)
         if len(buf) > max_bytes:
             raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                status_code=getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413),
                 detail=(
                     f"Uploaded file '{upload.filename or 'file'}' exceeds "
                     f"maximum allowed size of {max_bytes} bytes"
@@ -190,13 +192,20 @@ async def update_knowledge_base(
 ):
     """Update knowledge base configuration."""
     try:
+        fields_set = getattr(payload, "model_fields_set", set())
         return await client.update_knowledge_base(
             kb_id,
             name=payload.name,
-            description=payload.description,
-            system_prompt=payload.system_prompt,
-            llm_provider=payload.llm_provider,
-            llm_model=payload.llm_model,
+            description=(
+                payload.description if "description" in fields_set else UNSET
+            ),
+            system_prompt=(
+                payload.system_prompt if "system_prompt" in fields_set else UNSET
+            ),
+            llm_provider=(
+                payload.llm_provider if "llm_provider" in fields_set else UNSET
+            ),
+            llm_model=payload.llm_model if "llm_model" in fields_set else UNSET,
             chunk_size=payload.chunk_size,
             chunk_overlap=payload.chunk_overlap,
             min_chunk_size=payload.min_chunk_size,
@@ -286,6 +295,16 @@ async def upload_documents(
 
         if not files:
             raise ValidationError("At least one file must be uploaded")
+        if chunking_strategy is not None and chunking_strategy not in (
+            "recursive",
+            "llm",
+        ):
+            raise ValidationError("chunking_strategy must be 'recursive' or 'llm'")
+        if ocr_strategy is not None and ocr_strategy not in ("auto", "always", "never"):
+            raise ValidationError(
+                "ocr_strategy must be 'auto', 'always', or 'never'"
+            )
+        await client.get_knowledge_base(kb_id)
 
         logger.info(
             "API uploading %d document(s) to kb_id=%s async_process=%s",
@@ -294,54 +313,74 @@ async def upload_documents(
             async_process,
         )
         uploaded_docs: List[DocumentInfo] = []
-        for upload in files:
-            filename = upload.filename or "document.txt"
-            try:
-                raw_bytes = await _read_upload_bounded(
-                    upload, client.config.max_upload_bytes
-                )
-            finally:
-                await upload.close()
+        created_pending_ids: List[str] = []
+        pending_tasks: List[tuple] = []
+        try:
+            for idx, upload in enumerate(files):
+                filename = upload.filename or "document.txt"
+                try:
+                    raw_bytes = await _read_upload_bounded(
+                        upload, client.config.max_upload_bytes
+                    )
+                finally:
+                    await upload.close()
 
-            if async_process:
-                doc_info, raw_data, should_process = (
-                    await client.schedule_document_upload(
+                if async_process:
+                    doc_info, raw_data, should_process = (
+                        await client.schedule_document_upload(
+                            kb_id,
+                            raw_bytes,
+                            filename=filename,
+                            metadata=parsed_meta,
+                            deduplicate=deduplicate,
+                        )
+                    )
+                    del raw_bytes
+                    if should_process:
+                        created_pending_ids.append(doc_info.id)
+                        pending_tasks.append((doc_info.id, raw_data))
+                    uploaded_docs.append(doc_info)
+                else:
+                    doc_info = await client.upload_document(
                         kb_id,
                         raw_bytes,
                         filename=filename,
                         metadata=parsed_meta,
+                        chunking_strategy=chunking_strategy,
                         deduplicate=deduplicate,
+                        ocr_strategy=ocr_strategy,
+                        vision_extraction=vision_extraction,
+                        auto_enrich=auto_enrich,
                     )
-                )
-                del raw_bytes
-                if should_process:
-                    background_tasks.add_task(
-                        _run_background_ingestion,
-                        client,
-                        kb_id,
-                        doc_info.id,
-                        raw_data,
-                        chunking_strategy,
-                        parsed_meta,
-                        ocr_strategy,
-                        vision_extraction,
-                        auto_enrich,
-                    )
-                uploaded_docs.append(doc_info)
-            else:
-                doc_info = await client.upload_document(
-                    kb_id,
-                    raw_bytes,
-                    filename=filename,
-                    metadata=parsed_meta,
-                    chunking_strategy=chunking_strategy,
-                    deduplicate=deduplicate,
-                    ocr_strategy=ocr_strategy,
-                    vision_extraction=vision_extraction,
-                    auto_enrich=auto_enrich,
-                )
-                del raw_bytes
-                uploaded_docs.append(doc_info)
+                    del raw_bytes
+                    uploaded_docs.append(doc_info)
+        except Exception:
+            for pending_id in created_pending_ids:
+                try:
+                    await client.delete_document(pending_id, kb_id=kb_id)
+                except Exception:
+                    pass
+            raise
+        finally:
+            for upload in files:
+                try:
+                    await upload.close()
+                except Exception:
+                    pass
+
+        for pending_id, raw_data in pending_tasks:
+            background_tasks.add_task(
+                _run_background_ingestion,
+                client,
+                kb_id,
+                pending_id,
+                raw_data,
+                chunking_strategy,
+                parsed_meta,
+                ocr_strategy,
+                vision_extraction,
+                auto_enrich,
+            )
 
         return UploadDocumentsResponse(
             knowledge_base_id=kb_id,
@@ -540,34 +579,15 @@ async def extract_structured_json(
             provider=eff_provider, model=eff_model
         )
         backend = client.providers.get(pname)
-        schema_str = json.dumps(payload.json_schema, indent=2)
-        extra = (
-            f"\nAdditional instructions: {payload.instructions.strip()}"
-            if payload.instructions
-            else ""
-        )
-        raw_reply, _usage = await backend.chat_complete(
+        data = await client.structured_extractor.extract_raw_schema(
+            text=text_val or "",
+            json_schema=payload.json_schema,
+            provider=backend,
             model=mname,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are a precise document information extraction engine. Output valid JSON only.",
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Extract JSON matching this schema:{extra}\n{schema_str}\n\n"
-                        f"Document:\n{(text_val or '')[:16000]}"
-                    ),
-                },
-            ],
+            instructions=payload.instructions,
             temperature=payload.temperature,
-            json_mode=True,
-            response_schema=payload.json_schema,
         )
-        from doc_intelligence.extraction.structured import _strip_json_fences
-
-        return {"data": json.loads(_strip_json_fences(raw_reply))}
+        return {"data": data}
     except Exception as exc:
         _raise_http_error(exc)
 
@@ -616,13 +636,32 @@ async def search_alias(
 
 def _sse_stream_response(async_iter_factory) -> StreamingResponse:
     async def event_generator():
+        stream = None
         try:
-            async for chunk in async_iter_factory():
+            stream = async_iter_factory()
+            async for chunk in stream:
                 yield f"data: {chunk.model_dump_json()}\n\n"
-        except Exception as exc:
-            logger.error("SSE streaming error: %s", exc, exc_info=True)
+        except DocIntelligenceError as exc:
+            logger.warning("SSE streaming client/provider error: %s", exc)
             error_payload = json.dumps({"error": str(exc)})
             yield f"event: error\ndata: {error_payload}\n\n"
+        except Exception as exc:
+            error_ref = uuid.uuid4().hex[:8]
+            logger.error(
+                "SSE streaming error [ref=%s]: %s", error_ref, exc, exc_info=True
+            )
+            error_payload = json.dumps(
+                {"error": f"Internal server error (reference={error_ref})"}
+            )
+            yield f"event: error\ndata: {error_payload}\n\n"
+        finally:
+            if stream is not None:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -665,6 +704,8 @@ async def _handle_chat(
             rerank=request.rerank,
             expand_neighbors=request.expand_neighbors,
             rewrite_query=request.rewrite_query,
+            agentic=request.agentic,
+            max_agent_steps=request.max_agent_steps,
             llm_provider=request.llm_provider,
             llm_model=request.llm_model,
             max_tokens=request.max_tokens,
@@ -753,6 +794,12 @@ async def chat_alias(
                     else None
                 ),
                 filters=request.filters,
+                search_mode=request.search_mode,
+                rerank=request.rerank,
+                expand_neighbors=request.expand_neighbors,
+                rewrite_query=request.rewrite_query,
+                agentic=request.agentic,
+                max_agent_steps=request.max_agent_steps,
                 llm_provider=request.llm_provider,
                 llm_model=request.llm_model,
                 max_tokens=request.max_tokens,
@@ -845,21 +892,36 @@ async def update_agent(
 ):
     """Update an agent's system prompt, settings, or assigned knowledge bases."""
     try:
+        fields_set = getattr(payload, "model_fields_set", set())
         return await client.update_agent(
             agent_id,
             name=payload.name,
             system_prompt=payload.system_prompt,
-            description=payload.description,
+            description=(
+                payload.description if "description" in fields_set else UNSET
+            ),
             knowledge_base_ids=payload.resolved_knowledge_base_ids(),
-            llm_provider=payload.llm_provider,
-            llm_model=payload.llm_model,
-            temperature=payload.temperature,
-            max_tokens=payload.max_tokens,
+            llm_provider=(
+                payload.llm_provider if "llm_provider" in fields_set else UNSET
+            ),
+            llm_model=payload.llm_model if "llm_model" in fields_set else UNSET,
+            temperature=(
+                payload.temperature if "temperature" in fields_set else UNSET
+            ),
+            max_tokens=payload.max_tokens if "max_tokens" in fields_set else UNSET,
             use_knowledge_base=payload.use_knowledge_base,
             retrieval_limit=payload.retrieval_limit,
-            min_similarity_score=payload.min_similarity_score,
-            max_per_document=payload.max_per_document,
-            default_filters=payload.default_filters,
+            min_similarity_score=(
+                payload.min_similarity_score
+                if "min_similarity_score" in fields_set
+                else UNSET
+            ),
+            max_per_document=(
+                payload.max_per_document if "max_per_document" in fields_set else UNSET
+            ),
+            default_filters=(
+                payload.default_filters if "default_filters" in fields_set else UNSET
+            ),
             metadata=payload.metadata,
         )
     except Exception as exc:

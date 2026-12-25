@@ -6,7 +6,15 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from doc_intelligence.exceptions import ValidationError
+
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]*")
+_VALID_FILTER_OPS = frozenset(
+    {"$in", "$nin", "$ne", "$eq", "$gt", "$gte", "$lt", "$lte", "$contains"}
+)
+
+# Sentinel distinguishing "omitted" from explicit None in partial updates
+UNSET: Any = object()
 
 
 def utc_now() -> datetime:
@@ -21,15 +29,50 @@ def tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
+def _safe_rel_compare(actual: Any, target: Any, op: str) -> bool:
+    if actual is None or target is None:
+        return False
+    # Prevent bool from comparing numerically with int/float unexpectedly
+    if isinstance(actual, bool) != isinstance(target, bool):
+        return False
+    try:
+        if op == "$gt":
+            return bool(actual > target)
+        if op == "$gte":
+            return bool(actual >= target)
+        if op == "$lt":
+            return bool(actual < target)
+        if op == "$lte":
+            return bool(actual <= target)
+    except TypeError:
+        return False
+    return False
+
+
 def matches_metadata_filter(actual: Any, expected: Any) -> bool:
     """Evaluate scalar, collection, or operator-dict ($in, $nin, $gte, $lte, $gt, $lt, $ne, $contains) filters."""
     if isinstance(expected, dict):
+        if not expected:
+            return actual == {}
+        has_ops = any(isinstance(k, str) and k.startswith("$") for k in expected)
+        if not has_ops:
+            return actual == expected
+
         for op, target in expected.items():
-            if op == "$in":
-                if actual not in target:
-                    return False
-            elif op == "$nin":
-                if actual in target:
+            if not isinstance(op, str) or not op.startswith("$"):
+                raise ValidationError(
+                    f"Cannot mix operator keys with non-operator key '{op}' in metadata filter"
+                )
+            if op not in _VALID_FILTER_OPS:
+                raise ValidationError(f"Unsupported metadata filter operator: {op}")
+
+            if op in ("$in", "$nin"):
+                if not isinstance(target, (list, tuple, set)):
+                    raise ValidationError(
+                        f"Metadata filter operator '{op}' requires a list, tuple, or set"
+                    )
+                in_target = actual in target
+                if (op == "$in" and not in_target) or (op == "$nin" and in_target):
                     return False
             elif op == "$ne":
                 if actual == target:
@@ -37,28 +80,19 @@ def matches_metadata_filter(actual: Any, expected: Any) -> bool:
             elif op == "$eq":
                 if actual != target:
                     return False
-            elif op == "$gt":
-                if actual is None or not (actual > target):
-                    return False
-            elif op == "$gte":
-                if actual is None or not (actual >= target):
-                    return False
-            elif op == "$lt":
-                if actual is None or not (actual < target):
-                    return False
-            elif op == "$lte":
-                if actual is None or not (actual <= target):
+            elif op in ("$gt", "$gte", "$lt", "$lte"):
+                if not _safe_rel_compare(actual, target, op):
                     return False
             elif op == "$contains":
-                if actual is None:
+                if actual is None or target is None:
                     return False
                 if isinstance(actual, (list, tuple, set)):
                     if target not in actual:
                         return False
-                elif str(target).lower() not in str(actual).lower():
-                    return False
-            else:
-                if actual != expected:
+                elif isinstance(actual, str):
+                    if str(target).lower() not in actual.lower():
+                        return False
+                else:
                     return False
         return True
 
@@ -80,7 +114,14 @@ def chunk_matches_filters(
             if not matches_metadata_filter(chunk.document_id, expected):
                 return False
         elif key == "document_ids":
-            if chunk.document_id not in expected:
+            if isinstance(expected, (str, bytes)):
+                if chunk.document_id != expected:
+                    return False
+            elif not isinstance(expected, (list, tuple, set)):
+                raise ValidationError(
+                    "Filter 'document_ids' requires a list, tuple, or set of document IDs"
+                )
+            elif chunk.document_id not in expected:
                 return False
         elif key in ("filename", "document_filename"):
             if not matches_metadata_filter(doc_filename, expected):
@@ -89,7 +130,7 @@ def chunk_matches_filters(
             if not matches_metadata_filter(chunk.chunk_index, expected):
                 return False
         else:
-            if key not in meta or not matches_metadata_filter(meta.get(key), expected):
+            if not matches_metadata_filter(meta.get(key), expected):
                 return False
     return True
 

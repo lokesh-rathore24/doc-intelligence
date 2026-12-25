@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Dict, List, Optional, Tuple
 
 from doc_intelligence.exceptions import ValidationError
@@ -15,13 +16,15 @@ SUPPORTED_PROVIDERS: Tuple[str, ...] = ("openai", "gemini", "anthropic")
 DEFAULT_LLM_MODELS: Dict[str, str] = {
     "openai": "gpt-4o-mini",
     "gemini": "gemini-2.5-flash",
-    "anthropic": "claude-3-5-sonnet-latest",
+    "anthropic": "claude-sonnet-4-20250514",
 }
 
 DEFAULT_EMBEDDING_MODELS: Dict[str, str] = {
     "openai": "text-embedding-3-small",
     "gemini": "gemini-embedding-001",
 }
+
+_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4)(?:$|[-_])")
 
 
 def infer_provider_from_model(model: Optional[str]) -> Optional[str]:
@@ -34,16 +37,16 @@ def infer_provider_from_model(model: Optional[str]) -> Optional[str]:
         or lower.startswith("models/gemini-")
         or lower.startswith("gemini-embedding-")
         or lower.startswith("text-embedding-004")
+        or lower.startswith("models/text-embedding-004")
         or lower.startswith("embedding-001")
+        or lower.startswith("models/embedding-001")
     ):
         return "gemini"
     if lower.startswith("claude-"):
         return "anthropic"
     if (
         lower.startswith("gpt-")
-        or lower.startswith("o1")
-        or lower.startswith("o3")
-        or lower.startswith("o4")
+        or _OPENAI_REASONING_RE.match(lower) is not None
         or lower.startswith("text-embedding-3-")
         or lower.startswith("text-embedding-ada-")
     ):
@@ -118,9 +121,11 @@ class ProviderRegistry:
             chosen_model = (
                 getattr(backend, "default_llm_model", None)
                 or DEFAULT_LLM_MODELS.get(chosen_provider)
-                or self.default_llm_model
-                or "gpt-4o-mini"
             )
+            if not chosen_model:
+                raise ValidationError(
+                    f"No default LLM model configured for provider '{chosen_provider}'; pass llm_model explicitly"
+                )
         return chosen_provider, chosen_model
 
     def resolve_embedding(
@@ -135,6 +140,10 @@ class ProviderRegistry:
             if provider
             else (inferred or self.default_embedding_provider)
         )
+        if chosen_provider == "anthropic":
+            raise ValidationError(
+                "Anthropic does not offer an embeddings API. Use 'openai', 'gemini', or a custom embedding provider."
+            )
         backend = self.get(chosen_provider)
 
         if model:
@@ -152,12 +161,17 @@ class ProviderRegistry:
             chosen_model = (
                 getattr(backend, "default_embedding_model", None)
                 or DEFAULT_EMBEDDING_MODELS.get(chosen_provider)
-                or self.default_embedding_model
-                or "text-embedding-3-small"
             )
+            if not chosen_model:
+                raise ValidationError(
+                    f"No default embedding model configured for provider '{chosen_provider}'; pass embedding_model explicitly"
+                )
         return chosen_provider, chosen_model
 
     async def close(self) -> None:
-        """Close all registered provider clients."""
-        for provider in self._providers.values():
-            await provider.close()
+        """Close all registered provider clients without aborting on first failure."""
+        for name, provider in self._providers.items():
+            try:
+                await provider.close()
+            except Exception as exc:
+                logger.warning("Failed closing provider '%s': %s", name, exc)

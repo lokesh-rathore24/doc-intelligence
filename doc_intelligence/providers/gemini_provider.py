@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import logging
+import random
 import uuid
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
@@ -18,17 +20,82 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_MAX_EMBED_BATCH = 100
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _BLOCKED_FINISH_REASONS = {
     "SAFETY",
     "RECITATION",
     "PROHIBITED_CONTENT",
     "BLOCKLIST",
     "SPII",
+    "MALFORMED_FUNCTION_CALL",
 }
+_STRIP_SCHEMA_KEYS = frozenset(
+    {
+        "$defs",
+        "$schema",
+        "$id",
+        "additionalProperties",
+        "default",
+        "examples",
+        "title",
+    }
+)
 
 
 def _clean_model_name(model: str) -> str:
     return model[len("models/") :] if model.startswith("models/") else model
+
+
+def _retry_delay(attempt: int, resp: Optional[httpx.Response] = None) -> float:
+    if resp is not None:
+        raw_ra = resp.headers.get("retry-after")
+        if raw_ra:
+            try:
+                return max(0.0, min(60.0, float(raw_ra)))
+            except ValueError:
+                pass
+    return (2**attempt) + random.uniform(0.0, 0.25)
+
+
+def _normalize_gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Dereference $defs/$ref and convert anyOf/null into OpenAPI-3.0 schema compatible with Gemini."""
+    defs = copy.deepcopy(schema.get("$defs") or schema.get("definitions") or {})
+
+    def _walk(node: Any, seen: frozenset) -> Any:
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node and isinstance(node["$ref"], str):
+            ref_name = node["$ref"].split("/")[-1]
+            if ref_name in defs and ref_name not in seen:
+                return _walk(copy.deepcopy(defs[ref_name]), seen | {ref_name})
+        if "anyOf" in node and isinstance(node["anyOf"], list):
+            non_null = [
+                sub
+                for sub in node["anyOf"]
+                if not (isinstance(sub, dict) and sub.get("type") == "null")
+            ]
+            has_null = len(non_null) < len(node["anyOf"])
+            if len(non_null) == 1:
+                resolved = _walk(copy.deepcopy(non_null[0]), seen)
+                if isinstance(resolved, dict) and has_null:
+                    resolved["nullable"] = True
+                return resolved
+
+        out: Dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _STRIP_SCHEMA_KEYS or k == "definitions":
+                continue
+            if k == "properties" and isinstance(v, dict):
+                out[k] = {pk: _walk(pv, seen) for pk, pv in v.items()}
+            elif k == "items" and isinstance(v, dict):
+                out[k] = _walk(v, seen)
+            elif isinstance(v, list):
+                out[k] = [_walk(el, seen) if isinstance(el, dict) else el for el in v]
+            else:
+                out[k] = v
+        return out
+
+    return _walk(schema, frozenset())
 
 
 def _extract_gemini_error(resp: httpx.Response) -> str:
@@ -54,8 +121,9 @@ def _convert_openai_tools_to_gemini(tools: List[Dict[str, Any]]) -> List[Dict[st
             "name": fn["name"],
             "description": fn.get("description", ""),
         }
-        if "parameters" in fn:
-            decl["parameters"] = fn["parameters"]
+        params = fn.get("parameters")
+        if isinstance(params, dict) and params.get("properties"):
+            decl["parameters"] = _normalize_gemini_schema(params)
         declarations.append(decl)
     return [{"functionDeclarations": declarations}] if declarations else []
 
@@ -141,7 +209,7 @@ def _build_gemini_payload(
         generation_config["maxOutputTokens"] = max_tokens
     if response_schema is not None:
         generation_config["responseMimeType"] = "application/json"
-        generation_config["responseSchema"] = response_schema
+        generation_config["responseSchema"] = _normalize_gemini_schema(response_schema)
     elif json_mode:
         generation_config["responseMimeType"] = "application/json"
 
@@ -161,8 +229,14 @@ def _build_gemini_payload(
 
 
 def _parse_gemini_response(
-    data: Dict[str, Any]
+    data: Dict[str, Any], *, is_stream_chunk: bool = False
 ) -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]]]:
+    if isinstance(data.get("error"), dict):
+        err = data["error"]
+        raise ProviderError(
+            f"Gemini stream error: {err.get('message') or json.dumps(err)}"
+        )
+
     prompt_feedback = data.get("promptFeedback") or {}
     if prompt_feedback.get("blockReason"):
         raise ProviderError(
@@ -172,12 +246,18 @@ def _parse_gemini_response(
     text_parts: List[str] = []
     tool_calls: List[Dict[str, Any]] = []
     candidates = data.get("candidates") or []
+    if not candidates and not is_stream_chunk:
+        raise ProviderError("Gemini returned no candidates")
     if candidates:
         cand = candidates[0]
         finish_reason = cand.get("finishReason")
+        if finish_reason in _BLOCKED_FINISH_REASONS:
+            raise ProviderError(
+                f"Gemini response stopped due to {finish_reason}"
+            )
         parts = (cand.get("content") or {}).get("parts") or []
         for part in parts:
-            if not isinstance(part, dict):
+            if not isinstance(part, dict) or part.get("thought"):
                 continue
             if "text" in part:
                 text_parts.append(part["text"])
@@ -190,14 +270,6 @@ def _parse_gemini_response(
                         "arguments": fc.get("args") or {},
                     }
                 )
-        if (
-            not text_parts
-            and not tool_calls
-            and finish_reason in _BLOCKED_FINISH_REASONS
-        ):
-            raise ProviderError(
-                f"Gemini response stopped due to {finish_reason}"
-            )
 
     usage: Optional[Dict[str, int]] = None
     usage_meta = data.get("usageMetadata")
@@ -232,6 +304,8 @@ class GeminiProvider(BaseModelProvider):
         http_client: Optional[httpx.AsyncClient] = None,
         max_retries: int = 3,
     ) -> None:
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self._api_key = api_key
         self._api_key_resolver = api_key_resolver
         self._base_url = base_url.rstrip("/")
@@ -263,9 +337,9 @@ class GeminiProvider(BaseModelProvider):
                 resp = await client.post(url, json=payload, headers=headers)
             except httpx.HTTPError as exc:
                 if attempt < self.max_retries - 1:
-                    wait_seconds = 2**attempt
+                    wait_seconds = _retry_delay(attempt)
                     logger.warning(
-                        "Gemini HTTP error (%s), retrying in %ds...", exc, wait_seconds
+                        "Gemini HTTP error (%s), retrying in %.2fs...", exc, wait_seconds
                     )
                     await asyncio.sleep(wait_seconds)
                     continue
@@ -274,10 +348,10 @@ class GeminiProvider(BaseModelProvider):
                 )
                 raise ProviderError(f"Gemini HTTP error: {exc}") from exc
 
-            if resp.status_code in (429, 503) and attempt < self.max_retries - 1:
-                wait_seconds = 2**attempt
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries - 1:
+                wait_seconds = _retry_delay(attempt, resp)
                 logger.warning(
-                    "Gemini HTTP %d, retrying in %ds...", resp.status_code, wait_seconds
+                    "Gemini HTTP %d, retrying in %.2fs...", resp.status_code, wait_seconds
                 )
                 await asyncio.sleep(wait_seconds)
                 continue
@@ -324,7 +398,10 @@ class GeminiProvider(BaseModelProvider):
                 raise ProviderError(
                     f"Gemini returned {len(embeddings)} embeddings for {len(batch)} inputs"
                 )
-            all_vectors.extend(item["values"] for item in embeddings)
+            for item in embeddings:
+                if not isinstance(item, dict) or "values" not in item:
+                    raise ProviderError("Malformed Gemini embedding payload missing 'values'")
+                all_vectors.append(item["values"])
 
         logger.debug(
             "Gemini generated %d embedding(s) with model=%s",
@@ -430,6 +507,7 @@ class GeminiProvider(BaseModelProvider):
         client = self._get_client()
 
         for attempt in range(self.max_retries):
+            yielded_any = False
             try:
                 async with client.stream(
                     "POST",
@@ -437,9 +515,12 @@ class GeminiProvider(BaseModelProvider):
                     json=payload,
                     headers={"x-goog-api-key": api_key},
                 ) as resp:
-                    if resp.status_code in (429, 503) and attempt < self.max_retries - 1:
+                    if (
+                        resp.status_code in _RETRYABLE_STATUS_CODES
+                        and attempt < self.max_retries - 1
+                    ):
                         await resp.aread()
-                        await asyncio.sleep(2**attempt)
+                        await asyncio.sleep(_retry_delay(attempt, resp))
                         continue
                     if resp.status_code >= 400:
                         await resp.aread()
@@ -447,9 +528,9 @@ class GeminiProvider(BaseModelProvider):
                             f"Gemini streaming error ({resp.status_code}): {_extract_gemini_error(resp)}"
                         )
                     async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data: "):
+                        if not line or not line.startswith("data:"):
                             continue
-                        raw = line[6:].strip()
+                        raw = line[5:].strip()
                         if not raw or raw == "[DONE]":
                             continue
                         try:
@@ -458,13 +539,16 @@ class GeminiProvider(BaseModelProvider):
                             raise ProviderError(
                                 f"Malformed JSON chunk in Gemini stream: {exc}"
                             ) from exc
-                        delta, _calls, usage = _parse_gemini_response(chunk_data)
+                        delta, _calls, usage = _parse_gemini_response(
+                            chunk_data, is_stream_chunk=True
+                        )
                         if delta or usage is not None:
+                            yielded_any = True
                             yield delta, usage
                     return
             except httpx.HTTPError as exc:
-                if attempt < self.max_retries - 1:
-                    await asyncio.sleep(2**attempt)
+                if not yielded_any and attempt < self.max_retries - 1:
+                    await asyncio.sleep(_retry_delay(attempt))
                     continue
                 logger.error(
                     "Gemini streaming HTTP error (model=%s): %s", clean_model, exc

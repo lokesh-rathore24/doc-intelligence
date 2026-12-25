@@ -61,8 +61,13 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
     prefixes = ("sqlite+aiosqlite:///", "sqlite:///")
     for prefix in prefixes:
         if database_url.startswith(prefix):
-            raw_path = database_url[len(prefix) :]
-            if raw_path and raw_path != ":memory:" and not raw_path.startswith("file:"):
+            raw_path = database_url[len(prefix) :].split("?", 1)[0]
+            if (
+                raw_path
+                and raw_path != ":memory:"
+                and not raw_path.startswith("file:")
+                and "mode=memory" not in database_url
+            ):
                 Path(raw_path).expanduser().resolve().parent.mkdir(
                     parents=True, exist_ok=True
                 )
@@ -162,9 +167,18 @@ def _reconcile_legacy_schema(sync_conn, schema: Optional[str]) -> bool:
         }
         q_conv = _qualified_table(sync_conn, "conversations", schema)
         if "agent_id" not in conv_cols:
-            sync_conn.execute(
-                text(f"ALTER TABLE {q_conv} ADD COLUMN agent_id VARCHAR(64)")
-            )
+            if dialect_name in ("postgresql", "mysql", "mariadb"):
+                q_agents = _qualified_table(sync_conn, "agents", schema)
+                sync_conn.execute(
+                    text(
+                        f"ALTER TABLE {q_conv} ADD COLUMN agent_id VARCHAR(64) "
+                        f"REFERENCES {q_agents}(id) ON DELETE SET NULL"
+                    )
+                )
+            else:
+                sync_conn.execute(
+                    text(f"ALTER TABLE {q_conv} ADD COLUMN agent_id VARCHAR(64)")
+                )
             existing_indexes = {
                 idx.get("name")
                 for idx in inspector.get_indexes("conversations", schema=schema)
@@ -250,7 +264,12 @@ class Database:
         _ensure_sqlite_parent_dir(normalized_url)
 
         is_sqlite = normalized_url.startswith("sqlite")
-        is_memory = ":memory:" in normalized_url
+        stripped_url = normalized_url.split("?", 1)[0].rstrip("/")
+        is_memory = (
+            ":memory:" in normalized_url
+            or "mode=memory" in normalized_url
+            or stripped_url in ("sqlite:", "sqlite+aiosqlite:")
+        )
 
         kwargs: Dict[str, Any] = {"echo": echo}
         if is_sqlite:
@@ -310,11 +329,14 @@ class Database:
         async with self.engine.begin() as conn:
             if self.schema:
                 dialect_name = conn.dialect.name
-                if dialect_name in ("postgresql", "mysql"):
+                if dialect_name == "sqlite":
+                    raise ConfigurationError(
+                        f"Custom database schema ('{self.schema}') is not supported with SQLite URLs"
+                    )
+                if dialect_name in ("postgresql", "mysql", "mariadb"):
+                    q_schema = conn.dialect.identifier_preparer.quote(self.schema)
                     await conn.execute(
-                        text(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
-                        if dialect_name == "postgresql"
-                        else text(f"CREATE SCHEMA IF NOT EXISTS `{self.schema}`")
+                        text(f"CREATE SCHEMA IF NOT EXISTS {q_schema}")
                     )
                 conn = await conn.execution_options(
                     schema_translate_map={None: self.schema}
@@ -398,11 +420,11 @@ class Database:
     async def session(self) -> AsyncIterator[AsyncSession]:
         """Yield a transactional AsyncSession that commits or rolls back cleanly."""
         db_session = self.session_factory()
-        if self.schema and not self._owns_engine:
-            await db_session.connection(
-                execution_options={"schema_translate_map": {None: self.schema}}
-            )
         try:
+            if self.schema and not self._owns_engine:
+                await db_session.connection(
+                    execution_options={"schema_translate_map": {None: self.schema}}
+                )
             yield db_session
             await db_session.commit()
         except Exception:
