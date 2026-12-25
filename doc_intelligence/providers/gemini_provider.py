@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import uuid
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import httpx
@@ -15,6 +17,14 @@ from doc_intelligence.providers.base import BaseModelProvider
 logger = logging.getLogger(__name__)
 
 _DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_MAX_EMBED_BATCH = 100
+_BLOCKED_FINISH_REASONS = {
+    "SAFETY",
+    "RECITATION",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+}
 
 
 def _clean_model_name(model: str) -> str:
@@ -34,12 +44,30 @@ def _extract_gemini_error(resp: httpx.Response) -> str:
     return resp.text or f"HTTP {resp.status_code}"
 
 
+def _convert_openai_tools_to_gemini(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    declarations = []
+    for tool in tools:
+        fn = tool.get("function") if tool.get("type") == "function" else tool
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        decl: Dict[str, Any] = {
+            "name": fn["name"],
+            "description": fn.get("description", ""),
+        }
+        if "parameters" in fn:
+            decl["parameters"] = fn["parameters"]
+        declarations.append(decl)
+    return [{"functionDeclarations": declarations}] if declarations else []
+
+
 def _build_gemini_payload(
     *,
-    messages: List[Dict[str, str]],
+    messages: List[Dict[str, Any]],
     temperature: float,
     max_tokens: Optional[int],
     json_mode: bool = False,
+    response_schema: Optional[Dict[str, Any]] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     system_parts: List[str] = []
     contents: List[Dict[str, Any]] = []
@@ -47,17 +75,63 @@ def _build_gemini_payload(
     for msg in messages:
         role = msg.get("role", "user")
         content = msg.get("content", "")
-        if not content:
-            continue
+
         if role == "system":
-            system_parts.append(content)
+            if isinstance(content, str) and content:
+                system_parts.append(content)
+            continue
+
+        if role == "tool":
+            tool_name = msg.get("name") or "tool"
+            try:
+                parsed_resp = (
+                    json.loads(content) if isinstance(content, str) else content
+                )
+                if not isinstance(parsed_resp, dict):
+                    parsed_resp = {"result": parsed_resp}
+            except Exception:
+                parsed_resp = {"result": str(content)}
+            part = {
+                "functionResponse": {
+                    "name": tool_name,
+                    "response": parsed_resp,
+                }
+            }
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
             continue
 
         gemini_role = "model" if role == "assistant" else "user"
+        msg_parts: List[Dict[str, Any]] = []
+        if isinstance(content, str) and content:
+            msg_parts.append({"text": content})
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    msg_parts.append({"text": item.get("text", "")})
+                elif isinstance(item, dict) and item.get("type") == "inline_data":
+                    msg_parts.append({"inlineData": item["inline_data"]})
+
+        if role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                msg_parts.append(
+                    {
+                        "functionCall": {
+                            "name": tc["name"],
+                            "args": tc.get("arguments") or {},
+                        }
+                    }
+                )
+
+        if not msg_parts:
+            continue
+
         if contents and contents[-1]["role"] == gemini_role:
-            contents[-1]["parts"].append({"text": content})
+            contents[-1]["parts"].extend(msg_parts)
         else:
-            contents.append({"role": gemini_role, "parts": [{"text": content}]})
+            contents.append({"role": gemini_role, "parts": msg_parts})
 
     if not contents:
         contents.append({"role": "user", "parts": [{"text": ""}]})
@@ -65,7 +139,10 @@ def _build_gemini_payload(
     generation_config: Dict[str, Any] = {"temperature": temperature}
     if max_tokens is not None:
         generation_config["maxOutputTokens"] = max_tokens
-    if json_mode:
+    if response_schema is not None:
+        generation_config["responseMimeType"] = "application/json"
+        generation_config["responseSchema"] = response_schema
+    elif json_mode:
         generation_config["responseMimeType"] = "application/json"
 
     payload: Dict[str, Any] = {
@@ -76,19 +153,51 @@ def _build_gemini_payload(
         payload["systemInstruction"] = {
             "parts": [{"text": "\n\n".join(system_parts)}]
         }
+    if tools:
+        gemini_tools = _convert_openai_tools_to_gemini(tools)
+        if gemini_tools:
+            payload["tools"] = gemini_tools
     return payload
 
 
-def _parse_gemini_text_and_usage(
+def _parse_gemini_response(
     data: Dict[str, Any]
-) -> Tuple[str, Optional[Dict[str, int]]]:
+) -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]]]:
+    prompt_feedback = data.get("promptFeedback") or {}
+    if prompt_feedback.get("blockReason"):
+        raise ProviderError(
+            f"Gemini blocked prompt: {prompt_feedback['blockReason']}"
+        )
+
     text_parts: List[str] = []
+    tool_calls: List[Dict[str, Any]] = []
     candidates = data.get("candidates") or []
     if candidates:
-        parts = (candidates[0].get("content") or {}).get("parts") or []
+        cand = candidates[0]
+        finish_reason = cand.get("finishReason")
+        parts = (cand.get("content") or {}).get("parts") or []
         for part in parts:
-            if isinstance(part, dict) and "text" in part:
+            if not isinstance(part, dict):
+                continue
+            if "text" in part:
                 text_parts.append(part["text"])
+            elif "functionCall" in part:
+                fc = part["functionCall"]
+                tool_calls.append(
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:12]}",
+                        "name": fc.get("name", ""),
+                        "arguments": fc.get("args") or {},
+                    }
+                )
+        if (
+            not text_parts
+            and not tool_calls
+            and finish_reason in _BLOCKED_FINISH_REASONS
+        ):
+            raise ProviderError(
+                f"Gemini response stopped due to {finish_reason}"
+            )
 
     usage: Optional[Dict[str, int]] = None
     usage_meta = data.get("usageMetadata")
@@ -101,13 +210,18 @@ def _parse_gemini_text_and_usage(
             "completion_tokens": cand_t,
             "total_tokens": total_t,
         }
-    return "".join(text_parts), usage
+    return "".join(text_parts), tool_calls, usage
 
 
 class GeminiProvider(BaseModelProvider):
-    """Google Gemini API provider for chat completions, streaming, and embeddings."""
+    """Google Gemini API provider for chat completions, streaming, embeddings, tools, and vision."""
 
     provider_name = "gemini"
+    supports_vision = True
+    supports_tools = True
+    max_embed_batch_size = _GEMINI_MAX_EMBED_BATCH
+    default_llm_model = "gemini-2.5-flash"
+    default_embedding_model = "gemini-embedding-001"
 
     def __init__(
         self,
@@ -155,7 +269,9 @@ class GeminiProvider(BaseModelProvider):
                     )
                     await asyncio.sleep(wait_seconds)
                     continue
-                logger.error("Gemini HTTP error after %d attempts: %s", self.max_retries, exc)
+                logger.error(
+                    "Gemini HTTP error after %d attempts: %s", self.max_retries, exc
+                )
                 raise ProviderError(f"Gemini HTTP error: {exc}") from exc
 
             if resp.status_code in (429, 503) and attempt < self.max_retries - 1:
@@ -174,42 +290,58 @@ class GeminiProvider(BaseModelProvider):
             return resp.json()
         raise ProviderError("Gemini request failed after retries")
 
-    async def embed(self, texts: List[str], model: str) -> List[List[float]]:
+    async def embed(
+        self,
+        texts: List[str],
+        model: str,
+        *,
+        dimensions: Optional[int] = None,
+    ) -> List[List[float]]:
         api_key = self._resolve_key()
         clean_model = _clean_model_name(model)
         url = f"{self._base_url}/models/{clean_model}:batchEmbedContents"
-        payload = {
-            "requests": [
-                {
+
+        all_vectors: List[List[float]] = []
+        for start in range(0, len(texts), _GEMINI_MAX_EMBED_BATCH):
+            batch = texts[start : start + _GEMINI_MAX_EMBED_BATCH]
+            requests_payload = []
+            for text in batch:
+                req_item: Dict[str, Any] = {
                     "model": f"models/{clean_model}",
                     "content": {"parts": [{"text": text}]},
                 }
-                for text in texts
-            ]
-        }
-        data = await self._post_with_retry(
-            url, payload, headers={"x-goog-api-key": api_key}
-        )
-        embeddings = data.get("embeddings") or []
-        if len(embeddings) != len(texts):
-            raise ProviderError(
-                f"Gemini returned {len(embeddings)} embeddings for {len(texts)} inputs"
+                if dimensions is not None:
+                    req_item["outputDimensionality"] = dimensions
+                requests_payload.append(req_item)
+
+            data = await self._post_with_retry(
+                url,
+                {"requests": requests_payload},
+                headers={"x-goog-api-key": api_key},
             )
+            embeddings = data.get("embeddings") or []
+            if len(embeddings) != len(batch):
+                raise ProviderError(
+                    f"Gemini returned {len(embeddings)} embeddings for {len(batch)} inputs"
+                )
+            all_vectors.extend(item["values"] for item in embeddings)
+
         logger.debug(
             "Gemini generated %d embedding(s) with model=%s",
-            len(embeddings),
+            len(all_vectors),
             clean_model,
         )
-        return [item["values"] for item in embeddings]
+        return all_vectors
 
     async def chat_complete(
         self,
         *,
         model: str,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
         json_mode: bool = False,
+        response_schema: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Dict[str, int]]:
         api_key = self._resolve_key()
         clean_model = _clean_model_name(model)
@@ -219,18 +351,70 @@ class GeminiProvider(BaseModelProvider):
             temperature=temperature,
             max_tokens=max_tokens,
             json_mode=json_mode,
+            response_schema=response_schema,
         )
         data = await self._post_with_retry(
             url, payload, headers={"x-goog-api-key": api_key}
         )
-        text, usage = _parse_gemini_text_and_usage(data)
+        text, _calls, usage = _parse_gemini_response(data)
         return text, usage or {}
+
+    async def chat_complete_with_tools(
+        self,
+        *,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        api_key = self._resolve_key()
+        clean_model = _clean_model_name(model)
+        url = f"{self._base_url}/models/{clean_model}:generateContent"
+        payload = _build_gemini_payload(
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+        )
+        data = await self._post_with_retry(
+            url, payload, headers={"x-goog-api-key": api_key}
+        )
+        text, calls, usage = _parse_gemini_response(data)
+        return {"content": text, "tool_calls": calls, "usage": usage or {}}
+
+    async def describe_images(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        images: List[Tuple[bytes, str]],
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, int]]:
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for raw_bytes, mime_type in images:
+            parts.append(
+                {
+                    "type": "inline_data",
+                    "inline_data": {
+                        "mimeType": mime_type,
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    },
+                }
+            )
+        return await self.chat_complete(
+            model=model,
+            messages=[{"role": "user", "content": parts}],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
 
     async def chat_stream(
         self,
         *,
         model: str,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
     ) -> AsyncIterator[Tuple[str, Optional[Dict[str, int]]]]:
@@ -244,31 +428,48 @@ class GeminiProvider(BaseModelProvider):
             json_mode=False,
         )
         client = self._get_client()
-        try:
-            async with client.stream(
-                "POST",
-                url,
-                json=payload,
-                headers={"x-goog-api-key": api_key},
-            ) as resp:
-                if resp.status_code >= 400:
-                    await resp.aread()
-                    raise ProviderError(
-                        f"Gemini streaming error ({resp.status_code}): {_extract_gemini_error(resp)}"
-                    )
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data: "):
+
+        for attempt in range(self.max_retries):
+            try:
+                async with client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers={"x-goog-api-key": api_key},
+                ) as resp:
+                    if resp.status_code in (429, 503) and attempt < self.max_retries - 1:
+                        await resp.aread()
+                        await asyncio.sleep(2**attempt)
                         continue
-                    raw = line[6:].strip()
-                    if not raw or raw == "[DONE]":
-                        continue
-                    chunk_data = json.loads(raw)
-                    delta, usage = _parse_gemini_text_and_usage(chunk_data)
-                    if delta or usage is not None:
-                        yield delta, usage
-        except httpx.HTTPError as exc:
-            logger.error("Gemini streaming HTTP error (model=%s): %s", clean_model, exc)
-            raise ProviderError(f"Gemini streaming HTTP error: {exc}") from exc
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        raise ProviderError(
+                            f"Gemini streaming error ({resp.status_code}): {_extract_gemini_error(resp)}"
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        raw = line[6:].strip()
+                        if not raw or raw == "[DONE]":
+                            continue
+                        try:
+                            chunk_data = json.loads(raw)
+                        except json.JSONDecodeError as exc:
+                            raise ProviderError(
+                                f"Malformed JSON chunk in Gemini stream: {exc}"
+                            ) from exc
+                        delta, _calls, usage = _parse_gemini_response(chunk_data)
+                        if delta or usage is not None:
+                            yield delta, usage
+                    return
+            except httpx.HTTPError as exc:
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(2**attempt)
+                    continue
+                logger.error(
+                    "Gemini streaming HTTP error (model=%s): %s", clean_model, exc
+                )
+                raise ProviderError(f"Gemini streaming HTTP error: {exc}") from exc
 
     async def close(self) -> None:
         if self._owns_client and self._http_client is not None:

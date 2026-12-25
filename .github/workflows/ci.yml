@@ -31,9 +31,10 @@ jobs:
           uv lock --check
           uv sync --python ${{ matrix.python-version }} --frozen --extra all
 
-      - name: Compile sources and run test suite
+      - name: Compile sources, check CLI, and run test suite
         run: |
-          uv run python -m compileall -q doc_intelligence/ app/ ui/ examples/ streamlit_app.py
+          uv run python -m compileall -q doc_intelligence/ app/ ui/ examples/ streamlit_app.py tests/
+          uv run doc-intel --help > /dev/null
           uv run pytest tests/ -v
 
   build:

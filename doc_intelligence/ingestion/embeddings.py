@@ -49,12 +49,13 @@ class EmbeddingService:
         text: str,
         model: Optional[str] = None,
         provider: Optional[str] = None,
+        dimensions: Optional[int] = None,
     ) -> List[float]:
         """Generate a single embedding vector."""
         if not text or not text.strip():
             raise ValidationError("Text cannot be empty")
         vectors = await self.generate_embeddings_batch(
-            [text], model=model, provider=provider
+            [text], model=model, provider=provider, dimensions=dimensions
         )
         return vectors[0]
 
@@ -63,6 +64,7 @@ class EmbeddingService:
         texts: List[str],
         model: Optional[str] = None,
         provider: Optional[str] = None,
+        dimensions: Optional[int] = None,
     ) -> List[List[float]]:
         """Generate embeddings in batches preserving input order."""
         if not texts:
@@ -92,6 +94,8 @@ class EmbeddingService:
         all_vectors: List[List[float]] = []
         for start in range(0, len(valid_texts), self.batch_size):
             batch = valid_texts[start : start + self.batch_size]
-            all_vectors.extend(await backend.embed(batch, model=target_model))
+            all_vectors.extend(
+                await backend.embed(batch, model=target_model, dimensions=dimensions)
+            )
 
         return all_vectors

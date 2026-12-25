@@ -26,16 +26,24 @@ SUPPORTED_UPLOAD_EXTENSIONS: Tuple[str, ...] = (
     "html",
     "htm",
     "docx",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
 )
 
 DEFAULT_PROVIDER_MODELS: Dict[str, Dict[str, str]] = {
     "openai": {
-        "llm": "gpt-3.5-turbo",
+        "llm": "gpt-4o-mini",
         "embedding": "text-embedding-3-small",
     },
     "gemini": {
         "llm": "gemini-2.5-flash",
         "embedding": "gemini-embedding-001",
+    },
+    "anthropic": {
+        "llm": "claude-3-5-sonnet-latest",
+        "embedding": "text-embedding-3-small",
     },
 }
 

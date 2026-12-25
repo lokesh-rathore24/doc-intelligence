@@ -7,7 +7,7 @@ import os
 from typing import Any, Dict, Literal, Optional
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from doc_intelligence.exceptions import ConfigurationError
 from doc_intelligence.providers.registry import (
@@ -70,25 +70,45 @@ class DocIntelligenceConfig(BaseModel):
         default="https://generativelanguage.googleapis.com/v1beta",
         description="Google Gemini API base URL.",
     )
-    default_embedding_provider: Literal["openai", "gemini"] = Field(
-        default="openai",
-        description="Default embedding provider ('openai' or 'gemini').",
+    anthropic_api_key: Optional[str] = Field(
+        default=None,
+        description="Anthropic API key (falls back to ANTHROPIC_API_KEY env var).",
     )
-    default_llm_provider: Literal["openai", "gemini"] = Field(
+    anthropic_base_url: str = Field(
+        default="https://api.anthropic.com/v1",
+        description="Anthropic API base URL.",
+    )
+    default_embedding_provider: str = Field(
         default="openai",
-        description="Default chat/chunking LLM provider ('openai' or 'gemini').",
+        description="Default embedding provider (e.g. 'openai', 'gemini', or custom registered provider).",
+    )
+    default_llm_provider: str = Field(
+        default="openai",
+        description="Default chat/chunking LLM provider (e.g. 'openai', 'gemini', 'anthropic', or custom).",
     )
     default_embedding_model: str = Field(
         default="text-embedding-3-small",
         description="Default embedding model for new knowledge bases.",
     )
     default_llm_model: str = Field(
-        default="gpt-3.5-turbo",
+        default="gpt-4o-mini",
         description="Default chat LLM model for new knowledge bases.",
     )
     default_chunking_strategy: Literal["recursive", "llm"] = Field(
         default="recursive",
         description="Default chunking strategy ('recursive' or 'llm').",
+    )
+    default_chunk_size_unit: Literal["chars", "tokens"] = Field(
+        default="chars",
+        description="Unit for chunk_size and chunk_overlap ('chars' or 'tokens').",
+    )
+    default_ocr_strategy: Literal["none", "auto", "always"] = Field(
+        default="none",
+        description="OCR extraction strategy for PDFs/images ('none', 'auto', or 'always').",
+    )
+    default_vision_extraction: bool = Field(
+        default=False,
+        description="Use Vision-capable LLM provider as fallback for image/scanned PDF pages.",
     )
     default_chunk_size: int = Field(default=2000, gt=0)
     default_chunk_overlap: int = Field(default=200, ge=0)
@@ -96,6 +116,19 @@ class DocIntelligenceConfig(BaseModel):
     default_retrieval_limit: int = Field(default=10, gt=0)
     default_max_per_document: Optional[int] = Field(default=3, ge=1)
     default_min_similarity_score: float = Field(default=0.3, ge=0.0, le=1.0)
+    default_search_mode: Literal["vector", "keyword", "hybrid"] = Field(
+        default="hybrid",
+        description="Default retrieval mode ('vector', 'keyword', or 'hybrid').",
+    )
+    default_rewrite_query: bool = Field(
+        default=False,
+        description="Rewrite follow-up chat queries into standalone search queries using conversation history.",
+    )
+    max_context_tokens: Optional[int] = Field(
+        default=12000,
+        gt=0,
+        description="Maximum token budget for assembled LLM prompt (system + history + RAG context).",
+    )
     default_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     default_max_retries: int = Field(default=3, ge=1)
     conversation_history_limit: int = Field(default=10, ge=0)
@@ -108,6 +141,18 @@ class DocIntelligenceConfig(BaseModel):
             "in-memory LRU cache (set None to disable eviction)."
         ),
     )
+    allow_legacy_pickle_vectors: bool = Field(
+        default=False,
+        description=(
+            "Allow deserializing legacy pickle-encoded vector blobs on read. "
+            "Keep False in production and migrate existing DBs with migrate_legacy_vectors()."
+        ),
+    )
+    max_upload_bytes: Optional[int] = Field(
+        default=50 * 1024 * 1024,
+        gt=0,
+        description="Maximum HTTP upload payload size in bytes per file (set None to disable limit).",
+    )
     text_preview_length: int = Field(default=200, gt=0)
     message_preview_length: int = Field(default=100, gt=0)
     log_level: str = Field(default="INFO", description="Default log level (DEBUG, INFO, WARNING, ERROR).")
@@ -115,6 +160,14 @@ class DocIntelligenceConfig(BaseModel):
         default="text", description="Log output format ('text' or 'json')."
     )
     sql_echo: bool = Field(default=False)
+
+    @field_validator("default_embedding_provider", "default_llm_provider")
+    @classmethod
+    def _normalize_provider_name(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not cleaned:
+            raise ValueError("Provider name cannot be empty")
+        return cleaned
 
     @model_validator(mode="after")
     def _align_provider_default_models(self) -> "DocIntelligenceConfig":
@@ -173,6 +226,8 @@ class DocIntelligenceConfig(BaseModel):
             "openai_base_url": os.getenv("OPENAI_BASE_URL"),
             "gemini_api_key": os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
             "gemini_base_url": os.getenv("GEMINI_BASE_URL"),
+            "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY"),
+            "anthropic_base_url": os.getenv("ANTHROPIC_BASE_URL"),
             "default_embedding_provider": env_emb_provider,
             "default_llm_provider": env_llm_provider,
             "default_embedding_model": env_emb_model,
@@ -182,8 +237,29 @@ class DocIntelligenceConfig(BaseModel):
             ),
             "log_level": os.getenv("LOG_LEVEL", "INFO"),
             "log_format": os.getenv("LOG_FORMAT", "text").lower(),
+            "allow_legacy_pickle_vectors": _parse_bool(
+                os.getenv("DOC_INTEL_ALLOW_LEGACY_PICKLE_VECTORS"), False
+            ),
         }
         cleaned = {k: v for k, v in env_values.items() if v is not None}
+
+        raw_max_upload = os.getenv("DOC_INTEL_MAX_UPLOAD_BYTES")
+        if raw_max_upload is not None:
+            stripped_up = raw_max_upload.strip().lower()
+            if stripped_up in ("none", "null", "unlimited", "0", ""):
+                cleaned["max_upload_bytes"] = None
+            else:
+                try:
+                    parsed_up = int(stripped_up)
+                except ValueError as exc:
+                    raise ConfigurationError(
+                        "DOC_INTEL_MAX_UPLOAD_BYTES must be a positive integer or 'none'"
+                    ) from exc
+                if parsed_up < 1:
+                    raise ConfigurationError(
+                        "DOC_INTEL_MAX_UPLOAD_BYTES must be >= 1 or 'none'"
+                    )
+                cleaned["max_upload_bytes"] = parsed_up
 
         raw_cache_max = os.getenv("DOC_INTEL_VECTOR_CACHE_MAX_KBS")
         if raw_cache_max is not None:
@@ -216,4 +292,30 @@ class DocIntelligenceConfig(BaseModel):
             self.gemini_api_key
             or os.getenv("GEMINI_API_KEY")
             or os.getenv("GOOGLE_API_KEY")
+        )
+
+    def resolve_anthropic_api_key(self) -> Optional[str]:
+        """Resolve Anthropic API key from explicit config or environment."""
+        return self.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY")
+
+    @classmethod
+    def for_ollama(
+        cls,
+        *,
+        llm_model: str = "llama3.2",
+        embedding_model: str = "nomic-embed-text",
+        base_url: str = "http://localhost:11434/v1",
+        database_url: str = "sqlite+aiosqlite:///./rag_pipeline.db",
+        **overrides,
+    ) -> "DocIntelligenceConfig":
+        """Build a zero-API-key configuration targeting a local Ollama server."""
+        return cls(
+            database_url=database_url,
+            openai_api_key="ollama",
+            openai_base_url=base_url,
+            default_llm_provider="openai",
+            default_llm_model=llm_model,
+            default_embedding_provider="openai",
+            default_embedding_model=embedding_model,
+            **overrides,
         )

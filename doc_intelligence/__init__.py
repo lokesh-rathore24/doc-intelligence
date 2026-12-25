@@ -3,6 +3,7 @@
 import logging as _logging
 
 from doc_intelligence.client import AsyncDocIntelligence, DocIntelligence
+from doc_intelligence.callbacks import CallbackHandler
 from doc_intelligence.config import DocIntelligenceConfig
 from doc_intelligence.logging import (
     configure_logging,
@@ -13,9 +14,17 @@ from doc_intelligence.db import (
     Base,
     BaseVectorStore,
     Database,
+    PgVectorStore,
+    QdrantVectorStore,
     SQLAlchemyVectorStore,
     VectorStore,
     normalize_async_database_url,
+)
+from doc_intelligence.evaluation import (
+    EvalCase,
+    EvalCaseResult,
+    EvalReport,
+    RAGEvaluator,
 )
 from doc_intelligence.exceptions import (
     ConfigurationError,
@@ -31,10 +40,17 @@ from doc_intelligence.providers import (
     DEFAULT_EMBEDDING_MODELS,
     DEFAULT_LLM_MODELS,
     SUPPORTED_PROVIDERS,
+    AnthropicProvider,
     BaseModelProvider,
     GeminiProvider,
     OpenAIProvider,
     ProviderRegistry,
+)
+from doc_intelligence.rag import (
+    BaseReranker,
+    CohereReranker,
+    LLMReranker,
+    LexicalOverlapReranker,
 )
 from doc_intelligence.schemas import (
     AgentCreate,
@@ -72,14 +88,18 @@ __all__ = [
     "AgentInfo",
     "AgentListResponse",
     "AgentUpdate",
+    "AnthropicProvider",
     "AsyncDocIntelligence",
     "Base",
     "BaseModelProvider",
+    "BaseReranker",
     "BaseVectorStore",
+    "CallbackHandler",
     "ChatMessage",
     "ChatRequest",
     "ChatResponse",
     "ChatStreamChunk",
+    "CohereReranker",
     "ConfigurationError",
     "ConflictError",
     "ConversationDetail",
@@ -94,16 +114,24 @@ __all__ = [
     "DocumentChunk",
     "DocumentInfo",
     "DocumentListResponse",
+    "EvalCase",
+    "EvalCaseResult",
+    "EvalReport",
     "ExtractionError",
     "GeminiProvider",
     "KnowledgeBaseCreate",
     "KnowledgeBaseInfo",
     "KnowledgeBaseUpdate",
+    "LLMReranker",
+    "LexicalOverlapReranker",
     "MessageInfo",
     "NotFoundError",
     "OpenAIProvider",
+    "PgVectorStore",
     "ProviderError",
     "ProviderRegistry",
+    "QdrantVectorStore",
+    "RAGEvaluator",
     "SQLAlchemyVectorStore",
     "SUPPORTED_PROVIDERS",
     "SearchRequest",

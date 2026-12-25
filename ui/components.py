@@ -179,6 +179,8 @@ def render_sources(
             filename = src.get("document_filename") or "Unknown document"
             chunk_idx = src.get("chunk_index")
             chunk_label = f"Chunk #{chunk_idx}" if chunk_idx is not None else "Chunk"
+            page_num = src.get("page_number")
+            section_path = src.get("section_path")
             score = src.get("similarity_score")
             score_pill = (
                 pill_html(f"Score {score:.3f}", score_variant(score))
@@ -189,6 +191,8 @@ def render_sources(
             src_kb_id = src.get("knowledge_base_id")
             if kb_name_by_id and src_kb_id and src_kb_id in kb_name_by_id:
                 kb_pill = pill_html(kb_name_by_id[src_kb_id], "indigo")
+            page_pill = pill_html(f"p. {page_num}", "slate") if page_num is not None else ""
+            sec_pill = pill_html(str(section_path), "slate") if section_path else ""
 
             preview = (src.get("text_preview") or "").strip()
             preview_html = (
@@ -202,7 +206,7 @@ def render_sources(
                 <div class="di-citation">
                     <div class="di-citation-header">
                         <span class="di-citation-title">{idx}. {escape_html(filename)}</span>
-                        <span>{kb_pill} {pill_html(chunk_label, "slate")} {score_pill}</span>
+                        <span>{kb_pill} {page_pill} {sec_pill} {pill_html(chunk_label, "slate")} {score_pill}</span>
                     </div>
                     {preview_html}
                 </div>

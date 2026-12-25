@@ -2,23 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import pickle
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.db.models import Chunk, Document, Embedding
+from doc_intelligence.exceptions import ValidationError
+from doc_intelligence.utils import chunk_matches_filters, matches_metadata_filter
 
 logger = logging.getLogger(__name__)
 
 _COMPACT_THRESHOLD = 512
+_VEC_MAGIC = b"VEC1"
+_UPSERT_BATCH = 500
 
 
 class BaseVectorStore(ABC):
@@ -71,18 +77,51 @@ class BaseVectorStore(ABC):
         return None
 
 
-def _deserialize_vector(raw_vector: Any) -> Optional[np.ndarray]:
-    """Deserialize an embedding stored as pickled numpy array or JSON."""
-    if isinstance(raw_vector, bytes):
+def _serialize_vector(arr: np.ndarray) -> bytes:
+    """Serialize a vector cleanly as header-prefixed little-endian float32 bytes."""
+    vec = np.asarray(arr, dtype="<f4").reshape(-1)
+    return _VEC_MAGIC + vec.tobytes()
+
+
+def _deserialize_vector(
+    raw_vector: Any, *, allow_legacy_pickle: bool = False
+) -> Optional[np.ndarray]:
+    """Deserialize an embedding stored as VEC1 float32 bytes, JSON, or opt-in legacy pickle."""
+    if isinstance(raw_vector, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw_vector)
+        if raw_bytes.startswith(_VEC_MAGIC):
+            payload = raw_bytes[len(_VEC_MAGIC) :]
+            if not payload:
+                return np.empty(0, dtype=np.float32)
+            return np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=True)
+
+        if raw_bytes[:1] in (b"[", b"{"):
+            arr = json.loads(raw_bytes.decode("utf-8"))
+            return np.asarray(arr, dtype=np.float32)
+
+        if raw_bytes[:1] == b"\x80":
+            if not allow_legacy_pickle:
+                raise ValidationError(
+                    "Legacy pickled embedding encountered. Set allow_legacy_pickle_vectors=True "
+                    "or run migrate_legacy_vectors() to convert stored embeddings safely."
+                )
+            arr = pickle.loads(raw_bytes)  # noqa: S301 - opt-in legacy migration only
+            return np.asarray(arr, dtype=np.float32)
+
         try:
-            arr = pickle.loads(raw_vector)
+            arr = json.loads(raw_bytes.decode("utf-8"))
             return np.asarray(arr, dtype=np.float32)
         except Exception:
-            arr = json.loads(raw_vector.decode("utf-8"))
-            return np.asarray(arr, dtype=np.float32)
+            if len(raw_bytes) % 4 == 0:
+                return np.frombuffer(raw_bytes, dtype="<f4").astype(
+                    np.float32, copy=True
+                )
+            raise ValidationError("Unrecognized binary embedding format")
+
     if isinstance(raw_vector, str):
         arr = json.loads(raw_vector)
         return np.asarray(arr, dtype=np.float32)
+
     return np.asarray(raw_vector, dtype=np.float32)
 
 
@@ -104,14 +143,27 @@ class _KBVectorCache:
     index_by_chunk_id: Dict[str, int] = field(default_factory=dict)
     matrix: Optional[np.ndarray] = None
     valid_mask: Optional[np.ndarray] = None
+    expected_dim: Optional[int] = None
+    fingerprint: Optional[Tuple[int, Optional[datetime]]] = None
+    dirty: bool = False
     _pending: Dict[str, Tuple[str, np.ndarray, bool]] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.chunk_ids) + len(self._pending)
 
+    def _validate_dim(self, dim: int) -> None:
+        if self.expected_dim is None:
+            self.expected_dim = dim
+        elif self.expected_dim != dim:
+            raise ValidationError(
+                f"Inconsistent embedding dimension in knowledge base: "
+                f"expected {self.expected_dim}, got {dim}"
+            )
+
     def add_or_update(
         self, chunk_id: str, document_id: str, unit_vec: np.ndarray, is_valid: bool
     ) -> None:
+        self._validate_dim(int(unit_vec.shape[0]))
         existing_idx = self.index_by_chunk_id.get(chunk_id)
         if (
             existing_idx is not None
@@ -138,6 +190,8 @@ class _KBVectorCache:
             self.index_by_chunk_id = {}
             self.matrix = None
             self.valid_mask = None
+            if not self._pending:
+                self.expected_dim = None
             return
 
         idx_arr = np.asarray(keep_indices, dtype=np.intp)
@@ -155,6 +209,8 @@ class _KBVectorCache:
             if self._pending.pop(cid, None) is not None:
                 removed += 1
         if self.matrix is None or not self.chunk_ids:
+            if not self._pending and self.matrix is None:
+                self.expected_dim = None
             return removed
 
         keep_indices = [
@@ -175,6 +231,8 @@ class _KBVectorCache:
             removed += 1
 
         if self.matrix is None or not self.document_ids:
+            if not self._pending and self.matrix is None:
+                self.expected_dim = None
             return removed
 
         keep_indices = [
@@ -254,15 +312,29 @@ def _chunk_matches_filters(
 class VectorStore(BaseVectorStore):
     """Default SQLAlchemy + NumPy KB-isolated vector store with bounded LRU caching."""
 
-    def __init__(self, *, max_cached_kbs: Optional[int] = 64) -> None:
+    def __init__(
+        self,
+        *,
+        max_cached_kbs: Optional[int] = 64,
+        allow_legacy_pickle: bool = False,
+    ) -> None:
         if max_cached_kbs is not None and max_cached_kbs < 1:
             raise ValueError("max_cached_kbs must be >= 1 or None")
         self.max_cached_kbs = max_cached_kbs
+        self.allow_legacy_pickle = allow_legacy_pickle
         self._kb_caches: OrderedDict[str, _KBVectorCache] = OrderedDict()
+        self._kb_locks: Dict[str, asyncio.Lock] = {}
+
+    def _get_kb_lock(self, knowledge_base_id: str) -> asyncio.Lock:
+        lock = self._kb_locks.get(knowledge_base_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._kb_locks[knowledge_base_id] = lock
+        return lock
 
     @staticmethod
     def _cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
-        """Compute normalized cosine similarity in [0, 1] between two vectors."""
+        """Compute non-negative cosine similarity in [0, 1] between two vectors."""
         arr1 = np.asarray(vec1, dtype=np.float32).reshape(-1)
         arr2 = np.asarray(vec2, dtype=np.float32).reshape(-1)
         norm1 = float(np.linalg.norm(arr1))
@@ -270,52 +342,79 @@ class VectorStore(BaseVectorStore):
         if norm1 == 0.0 or norm2 == 0.0:
             return 0.0
         sim = float(np.dot(arr1, arr2) / (norm1 * norm2))
-        return max(0.0, min(1.0, (sim + 1.0) / 2.0))
+        return max(0.0, min(1.0, sim))
+
+    async def _get_kb_fingerprint(
+        self, session: AsyncSession, knowledge_base_id: str
+    ) -> Tuple[int, Optional[datetime]]:
+        stmt = (
+            select(func.count(Embedding.id), func.max(Embedding.created_at))
+            .join(Chunk, Embedding.chunk_id == Chunk.id)
+            .filter(Chunk.knowledge_base_id == knowledge_base_id)
+        )
+        row = (await session.execute(stmt)).one()
+        return int(row[0] or 0), row[1]
 
     async def _load_kb_cache(
         self, session: AsyncSession, knowledge_base_id: str
     ) -> _KBVectorCache:
         """Stream embeddings for a KB into a compact contiguous matrix cache."""
-        cached = self._kb_caches.get(knowledge_base_id)
-        if cached is not None:
-            self._kb_caches.move_to_end(knowledge_base_id)
-            return cached
+        async with self._get_kb_lock(knowledge_base_id):
+            fp = await self._get_kb_fingerprint(session, knowledge_base_id)
+            cached = self._kb_caches.get(knowledge_base_id)
+            if (
+                cached is not None
+                and not cached.dirty
+                and cached.fingerprint == fp
+            ):
+                self._kb_caches.move_to_end(knowledge_base_id)
+                return cached
 
-        stmt = (
-            select(Embedding.chunk_id, Chunk.document_id, Embedding.embedding_vector)
-            .join(Chunk, Embedding.chunk_id == Chunk.id)
-            .filter(Chunk.knowledge_base_id == knowledge_base_id)
-            .execution_options(yield_per=1000)
-        )
-        result_stream = await session.stream(stmt)
-
-        kb_cache = _KBVectorCache()
-        async for chunk_id, document_id, raw_vector in result_stream:
-            try:
-                vec = _deserialize_vector(raw_vector)
-                if vec is None or vec.size == 0:
-                    continue
-                unit_vec, is_valid = _normalize_vector(vec)
-                kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to deserialize embedding for chunk %s: %s", chunk_id, exc
+            stmt = (
+                select(
+                    Embedding.chunk_id, Chunk.document_id, Embedding.embedding_vector
                 )
-        kb_cache.rebuild_matrix()
+                .join(Chunk, Embedding.chunk_id == Chunk.id)
+                .filter(Chunk.knowledge_base_id == knowledge_base_id)
+                .execution_options(yield_per=1000)
+            )
+            result_stream = await session.stream(stmt)
 
-        self._kb_caches[knowledge_base_id] = kb_cache
-        self._kb_caches.move_to_end(knowledge_base_id)
-        if self.max_cached_kbs is not None:
-            while len(self._kb_caches) > self.max_cached_kbs:
-                evicted_kb, _ = self._kb_caches.popitem(last=False)
-                logger.debug("Evicted LRU vector cache for kb=%s", evicted_kb)
+            kb_cache = _KBVectorCache()
+            async for chunk_id, document_id, raw_vector in result_stream:
+                try:
+                    vec = _deserialize_vector(
+                        raw_vector, allow_legacy_pickle=self.allow_legacy_pickle
+                    )
+                    if vec is None or vec.size == 0:
+                        continue
+                    unit_vec, is_valid = _normalize_vector(vec)
+                    kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
+                except ValidationError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to deserialize embedding for chunk %s: %s",
+                        chunk_id,
+                        exc,
+                    )
+            kb_cache.rebuild_matrix()
+            kb_cache.fingerprint = fp
 
-        logger.info(
-            "Loaded %d embedding(s) into vector cache for kb=%s",
-            len(kb_cache),
-            knowledge_base_id,
-        )
-        return kb_cache
+            self._kb_caches[knowledge_base_id] = kb_cache
+            self._kb_caches.move_to_end(knowledge_base_id)
+            if self.max_cached_kbs is not None:
+                while len(self._kb_caches) > self.max_cached_kbs:
+                    evicted_kb, _ = self._kb_caches.popitem(last=False)
+                    self._kb_locks.pop(evicted_kb, None)
+                    logger.debug("Evicted LRU vector cache for kb=%s", evicted_kb)
+
+            logger.info(
+                "Loaded %d embedding(s) into vector cache for kb=%s",
+                len(kb_cache),
+                knowledge_base_id,
+            )
+            return kb_cache
 
     async def add_embeddings(
         self,
@@ -332,39 +431,96 @@ class VectorStore(BaseVectorStore):
             return
 
         chunk_ids = [item[0] for item in items]
-        existing_stmt = select(Embedding).filter(Embedding.chunk_id.in_(chunk_ids))
-        existing_rows = (await session.execute(existing_stmt)).scalars().all()
-        existing_map = {row.chunk_id: row for row in existing_rows}
+        existing_map: Dict[str, Embedding] = {}
+        for start in range(0, len(chunk_ids), _UPSERT_BATCH):
+            batch_ids = chunk_ids[start : start + _UPSERT_BATCH]
+            existing_stmt = select(Embedding).filter(Embedding.chunk_id.in_(batch_ids))
+            existing_rows = (await session.execute(existing_stmt)).scalars().all()
+            for row in existing_rows:
+                existing_map[row.chunk_id] = row
 
-        kb_cache = self._kb_caches.get(knowledge_base_id)
-        if kb_cache is not None:
-            self._kb_caches.move_to_end(knowledge_base_id)
+        async with self._get_kb_lock(knowledge_base_id):
+            kb_cache = self._kb_caches.get(knowledge_base_id)
+            if kb_cache is not None:
+                self._kb_caches.move_to_end(knowledge_base_id)
 
-        for chunk_id, document_id, vector_list, model_name in items:
-            arr = np.asarray(vector_list, dtype=np.float32)
-            emb_bytes = pickle.dumps(arr)
-            existing = existing_map.get(chunk_id)
-            if existing is not None:
-                existing.embedding_vector = emb_bytes
-                existing.model_name = model_name
-            else:
-                session.add(
-                    Embedding(
-                        id=f"emb_{chunk_id}",
-                        chunk_id=chunk_id,
-                        embedding_vector=emb_bytes,
-                        model_name=model_name,
+            new_rows: List[Embedding] = []
+            for chunk_id, document_id, vector_list, model_name in items:
+                arr = np.asarray(vector_list, dtype=np.float32)
+                emb_bytes = _serialize_vector(arr)
+                existing = existing_map.get(chunk_id)
+                if existing is not None:
+                    existing.embedding_vector = emb_bytes
+                    existing.model_name = model_name
+                else:
+                    new_rows.append(
+                        Embedding(
+                            id=f"emb_{chunk_id}"[:128],
+                            chunk_id=chunk_id,
+                            embedding_vector=emb_bytes,
+                            model_name=model_name,
+                        )
                     )
-                )
+
+                if kb_cache is not None:
+                    unit_vec, is_valid = _normalize_vector(arr)
+                    kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
+
+            if new_rows:
+                session.add_all(new_rows)
+            await session.flush()
 
             if kb_cache is not None:
-                unit_vec, is_valid = _normalize_vector(arr)
-                kb_cache.add_or_update(chunk_id, document_id, unit_vec, is_valid)
+                kb_cache.fingerprint = await self._get_kb_fingerprint(
+                    session, knowledge_base_id
+                )
+                kb_cache.dirty = False
 
-        await session.flush()
         logger.debug(
             "Stored %d embedding(s) for kb=%s", len(items), knowledge_base_id
         )
+
+    async def migrate_legacy_vectors(
+        self,
+        session: AsyncSession,
+        knowledge_base_id: Optional[str] = None,
+    ) -> int:
+        """Convert legacy pickled/JSON embeddings into safe VEC1 float32 format."""
+        stmt = select(Embedding)
+        if knowledge_base_id is not None:
+            stmt = stmt.join(Chunk, Embedding.chunk_id == Chunk.id).filter(
+                Chunk.knowledge_base_id == knowledge_base_id
+            )
+        rows = (await session.execute(stmt)).scalars().all()
+        converted = 0
+        for row in rows:
+            raw = row.embedding_vector
+            if isinstance(raw, (bytes, bytearray)) and bytes(raw).startswith(_VEC_MAGIC):
+                continue
+            vec = _deserialize_vector(raw, allow_legacy_pickle=True)
+            if vec is None:
+                continue
+            row.embedding_vector = _serialize_vector(vec)
+            converted += 1
+        if converted:
+            await session.flush()
+            if knowledge_base_id is not None:
+                self.invalidate_kb(knowledge_base_id)
+            else:
+                self.clear_cache()
+        return converted
+
+    async def delete_document(
+        self, session: AsyncSession, knowledge_base_id: str, document_id: str
+    ) -> None:
+        async with self._get_kb_lock(knowledge_base_id):
+            kb_cache = self._kb_caches.get(knowledge_base_id)
+            if kb_cache is not None:
+                kb_cache.remove_document(document_id)
+                kb_cache.fingerprint = await self._get_kb_fingerprint(
+                    session, knowledge_base_id
+                )
+                kb_cache.dirty = False
 
     def remove_document(self, knowledge_base_id: str, document_id: str) -> None:
         """Remove a document's vectors from the in-memory KB cache."""
@@ -373,6 +529,7 @@ class VectorStore(BaseVectorStore):
             return
         removed = kb_cache.remove_document(document_id)
         if removed:
+            kb_cache.dirty = True
             logger.debug(
                 "Evicted %d vector(s) for doc=%s from cache kb=%s",
                 removed,
@@ -390,6 +547,7 @@ class VectorStore(BaseVectorStore):
         if self._kb_caches:
             logger.debug("Cleared vector cache (%d KB entries)", len(self._kb_caches))
         self._kb_caches.clear()
+        self._kb_locks.clear()
 
     async def search(
         self,
@@ -423,19 +581,40 @@ class VectorStore(BaseVectorStore):
             )
 
         raw_sims = np.einsum("ij,j->i", kb_cache.matrix, q_norm)
-        scores = np.clip((raw_sims + 1.0) / 2.0, 0.0, 1.0)
+        scores = np.clip(raw_sims, 0.0, 1.0)
         if kb_cache.valid_mask is not None:
             scores = np.where(kb_cache.valid_mask, scores, 0.0)
 
-        allowed_doc_ids: Optional[Iterable[str]] = None
+        allowed_doc_ids: Optional[Set[str]] = None
         if filters:
-            if filters.get("document_id") is not None:
+            if filters.get("document_id") is not None and not isinstance(
+                filters["document_id"], dict
+            ):
                 val = filters["document_id"]
                 allowed_doc_ids = set(val) if isinstance(val, (list, tuple, set)) else {val}
             elif filters.get("document_ids") is not None:
                 allowed_doc_ids = set(filters["document_ids"])
 
+            fn_filter = filters.get("filename") or filters.get("document_filename")
+            if fn_filter is not None and not isinstance(fn_filter, dict):
+                fn_stmt = select(Document.id, Document.filename).filter(
+                    Document.knowledge_base_id == knowledge_base_id
+                )
+                doc_rows = (await session.execute(fn_stmt)).all()
+                matched_fn_ids = {
+                    did
+                    for did, fname in doc_rows
+                    if matches_metadata_filter(fname, fn_filter)
+                }
+                allowed_doc_ids = (
+                    matched_fn_ids
+                    if allowed_doc_ids is None
+                    else (allowed_doc_ids & matched_fn_ids)
+                )
+
         if allowed_doc_ids is not None:
+            if not allowed_doc_ids:
+                return []
             doc_mask = np.array(
                 [doc_id in allowed_doc_ids for doc_id in kb_cache.document_ids],
                 dtype=bool,
@@ -473,7 +652,7 @@ class VectorStore(BaseVectorStore):
                 if entry is None:
                     continue
                 chunk, doc_filename = entry
-                if filters and not _chunk_matches_filters(chunk, doc_filename, filters):
+                if filters and not chunk_matches_filters(chunk, doc_filename, filters):
                     continue
 
                 doc_id = chunk.document_id

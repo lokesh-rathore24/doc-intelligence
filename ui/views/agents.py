@@ -54,7 +54,7 @@ def _render_edit_agent_panel(
                 format_func=lambda k: kb_name_by_id.get(k, k),
             )
 
-            provider_opts = ["inherit", "openai", "gemini"]
+            provider_opts = ["inherit", "openai", "gemini", "anthropic"]
             cur_provider = agent.get("llm_provider") or "inherit"
             c1, c2, c3, c4 = st.columns(4)
             llm_provider = c1.selectbox(
@@ -213,7 +213,7 @@ def _render_create_agent_form(
 
         c1, c2, c3, c4 = st.columns(4)
         llm_provider = c1.selectbox(
-            "LLM Provider", options=["inherit", "openai", "gemini"], index=0
+            "LLM Provider", options=["inherit", "openai", "gemini", "anthropic"], index=0
         )
         llm_model = c2.text_input(
             "LLM Model (optional)",

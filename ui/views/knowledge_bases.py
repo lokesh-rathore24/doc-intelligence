@@ -46,7 +46,7 @@ def _render_edit_kb_panel(base_url: str, kb: Dict[str, Any]) -> None:
                 height=100,
             )
 
-            providers = ["openai", "gemini"]
+            providers = ["openai", "gemini", "anthropic"]
             cur_provider = kb.get("llm_provider") or "openai"
             c1, c2, c3 = st.columns(3)
             llm_provider = c1.selectbox(
@@ -146,8 +146,9 @@ def _render_edit_kb_panel(base_url: str, kb: Dict[str, Any]) -> None:
 
 def _render_create_kb_form(base_url: str) -> None:
     st.caption(
-        "Default models — OpenAI: `gpt-3.5-turbo` / `text-embedding-3-small` · "
-        "Gemini: `gemini-2.5-flash` / `gemini-embedding-001`"
+        "Default models — OpenAI: `gpt-4o-mini` / `text-embedding-3-small` · "
+        "Gemini: `gemini-2.5-flash` / `gemini-embedding-001` · "
+        "Anthropic: `claude-3-5-sonnet-latest`"
     )
     nonce = st.session_state.get("_create_kb_nonce", 0)
     with st.form(f"create_kb_studio_form_{nonce}", clear_on_submit=False):
@@ -164,7 +165,7 @@ def _render_create_kb_form(base_url: str) -> None:
 
         c1, c2 = st.columns(2)
         llm_provider = c1.selectbox(
-            "LLM Provider", options=["openai", "gemini"], index=0
+            "LLM Provider", options=["openai", "gemini", "anthropic"], index=0
         )
         llm_model = c2.text_input(
             "LLM Model (optional)",

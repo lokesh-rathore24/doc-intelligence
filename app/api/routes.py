@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import (
@@ -19,7 +20,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 
-from app.api.dependencies import get_doc_intelligence
+from app.api.dependencies import get_doc_intelligence, verify_api_key
 from app.api.models import (
     AgentChatRequest,
     AgentCreate,
@@ -33,12 +34,14 @@ from app.api.models import (
     DeleteResponse,
     DocumentInfo,
     DocumentListResponse,
+    DocumentSummaryResponse,
     KnowledgeBaseCreate,
     KnowledgeBaseInfo,
     KnowledgeBaseListResponse,
     KnowledgeBaseUpdate,
     SearchRequest,
     SearchResponse,
+    StructuredExtractRequest,
     UploadDocumentsResponse,
 )
 from doc_intelligence import (
@@ -53,10 +56,14 @@ from doc_intelligence import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(verify_api_key)])
+
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 def _raise_http_error(exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
     if isinstance(exc, NotFoundError):
         logger.debug("Resource not found: %s", exc)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
@@ -81,11 +88,36 @@ def _raise_http_error(exc: Exception) -> None:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
         )
-    logger.error("Unhandled API error: %s", exc, exc_info=True)
+    error_ref = uuid.uuid4().hex[:8]
+    logger.error("Unhandled API error [ref=%s]: %s", error_ref, exc, exc_info=True)
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"Internal server error: {exc}",
+        detail=f"Internal server error (reference={error_ref})",
     )
+
+
+async def _read_upload_bounded(
+    upload: UploadFile, max_bytes: Optional[int]
+) -> bytes:
+    """Read an UploadFile incrementally while enforcing max_upload_bytes."""
+    if max_bytes is None:
+        return await upload.read()
+
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Uploaded file '{upload.filename or 'file'}' exceeds "
+                    f"maximum allowed size of {max_bytes} bytes"
+                ),
+            )
+    return bytes(buf)
 
 
 # ------------------------------------------------------------------
@@ -126,11 +158,13 @@ async def create_knowledge_base(
 
 @router.get("/knowledge-bases", response_model=KnowledgeBaseListResponse)
 async def list_knowledge_bases(
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
-    """List all knowledge bases."""
+    """List knowledge bases."""
     try:
-        kbs = await client.list_knowledge_bases()
+        kbs = await client.list_knowledge_bases(limit=limit, offset=offset)
         return KnowledgeBaseListResponse(total=len(kbs), knowledge_bases=kbs)
     except Exception as exc:
         _raise_http_error(exc)
@@ -199,6 +233,9 @@ async def _run_background_ingestion(
     data: Optional[bytes],
     chunking_strategy: Optional[str],
     metadata: Optional[Dict[str, Any]],
+    ocr_strategy: Optional[str] = None,
+    vision_extraction: Optional[bool] = None,
+    auto_enrich: bool = False,
 ) -> None:
     try:
         await client.process_pending_document(
@@ -207,6 +244,9 @@ async def _run_background_ingestion(
             data,
             chunking_strategy=chunking_strategy,
             extra_metadata=metadata,
+            ocr_strategy=ocr_strategy,
+            vision_extraction=vision_extraction,
+            auto_enrich=auto_enrich,
         )
     except Exception as exc:
         logger.error("Background ingestion failed for doc %s: %s", doc_id, exc)
@@ -223,6 +263,9 @@ async def upload_documents(
     files: List[UploadFile] = File(...),
     metadata: Optional[str] = Form(None),
     chunking_strategy: Optional[str] = Form(None),
+    ocr_strategy: Optional[str] = Form(None),
+    vision_extraction: Optional[bool] = Form(None),
+    auto_enrich: bool = Form(False),
     async_process: bool = Query(
         False,
         description="Process chunking and embeddings in the background and return pending status immediately.",
@@ -254,7 +297,9 @@ async def upload_documents(
         for upload in files:
             filename = upload.filename or "document.txt"
             try:
-                raw_bytes = await upload.read()
+                raw_bytes = await _read_upload_bounded(
+                    upload, client.config.max_upload_bytes
+                )
             finally:
                 await upload.close()
 
@@ -278,6 +323,9 @@ async def upload_documents(
                         raw_data,
                         chunking_strategy,
                         parsed_meta,
+                        ocr_strategy,
+                        vision_extraction,
+                        auto_enrich,
                     )
                 uploaded_docs.append(doc_info)
             else:
@@ -288,6 +336,9 @@ async def upload_documents(
                     metadata=parsed_meta,
                     chunking_strategy=chunking_strategy,
                     deduplicate=deduplicate,
+                    ocr_strategy=ocr_strategy,
+                    vision_extraction=vision_extraction,
+                    auto_enrich=auto_enrich,
                 )
                 del raw_bytes
                 uploaded_docs.append(doc_info)
@@ -307,11 +358,16 @@ async def upload_documents(
 )
 async def list_kb_documents(
     kb_id: str,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
-    """List all documents inside a knowledge base."""
+    """List documents inside a knowledge base."""
     try:
-        docs = await client.list_documents(kb_id)
+        docs = await client.list_documents(
+            kb_id, status=status_filter, limit=limit, offset=offset
+        )
         return DocumentListResponse(
             knowledge_base_id=kb_id, total=len(docs), documents=docs
         )
@@ -365,6 +421,157 @@ async def delete_kb_document(
         _raise_http_error(exc)
 
 
+@router.post(
+    "/knowledge-bases/{kb_id}/reindex",
+    response_model=DocumentListResponse,
+)
+async def reindex_kb(
+    kb_id: str,
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Re-chunk and re-embed all documents in a knowledge base."""
+    try:
+        docs = await client.reindex_knowledge_base(kb_id)
+        return DocumentListResponse(
+            knowledge_base_id=kb_id, total=len(docs), documents=docs
+        )
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/documents/retry-failed",
+    response_model=DocumentListResponse,
+)
+async def retry_failed_kb_documents(
+    kb_id: str,
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Retry indexing all failed documents in a knowledge base."""
+    try:
+        docs = await client.retry_failed_documents(kb_id)
+        return DocumentListResponse(
+            knowledge_base_id=kb_id, total=len(docs), documents=docs
+        )
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/documents/{document_id}/reprocess",
+    response_model=DocumentInfo,
+)
+async def reprocess_kb_document(
+    kb_id: str,
+    document_id: str,
+    chunking_strategy: Optional[str] = Query(None),
+    ocr_strategy: Optional[str] = Query(None),
+    vision_extraction: Optional[bool] = Query(None),
+    auto_enrich: bool = Query(False),
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Re-extract, re-chunk, and re-embed a single document."""
+    try:
+        return await client.reprocess_document(
+            document_id,
+            kb_id=kb_id,
+            chunking_strategy=chunking_strategy,
+            ocr_strategy=ocr_strategy,
+            vision_extraction=vision_extraction,
+            auto_enrich=auto_enrich,
+        )
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/documents/{document_id}/summarize",
+    response_model=DocumentSummaryResponse,
+)
+async def summarize_kb_document(
+    kb_id: str,
+    document_id: str,
+    llm_provider: Optional[str] = Query(None),
+    llm_model: Optional[str] = Query(None),
+    persist: bool = Query(True),
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Generate and optionally persist a summary and metadata tags for an indexed document."""
+    try:
+        return await client.summarize_document(
+            document_id,
+            kb_id=kb_id,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            persist=persist,
+        )
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
+@router.post("/documents/extract")
+async def extract_structured_json(
+    payload: StructuredExtractRequest,
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Extract structured JSON matching a JSON schema from raw text or an indexed document."""
+    try:
+        if not payload.document_id and not (payload.text and payload.text.strip()):
+            raise ValidationError("Either document_id or text is required")
+
+        await client.initialize()
+        eff_provider = payload.llm_provider
+        eff_model = payload.llm_model
+        text_val = payload.text
+
+        if payload.document_id:
+            doc, doc_text = await client._load_document_text(
+                payload.document_id, kb_id=payload.knowledge_base_id
+            )
+            text_val = doc_text
+            if eff_provider is None and eff_model is None:
+                async with client.database.session() as session:
+                    kb = await client.kb_repo.get(session, doc.knowledge_base_id)
+                    if kb is not None:
+                        eff_provider = kb.llm_provider
+                        eff_model = kb.llm_model
+
+        pname, mname = client.providers.resolve_llm(
+            provider=eff_provider, model=eff_model
+        )
+        backend = client.providers.get(pname)
+        schema_str = json.dumps(payload.json_schema, indent=2)
+        extra = (
+            f"\nAdditional instructions: {payload.instructions.strip()}"
+            if payload.instructions
+            else ""
+        )
+        raw_reply, _usage = await backend.chat_complete(
+            model=mname,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a precise document information extraction engine. Output valid JSON only.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Extract JSON matching this schema:{extra}\n{schema_str}\n\n"
+                        f"Document:\n{(text_val or '')[:16000]}"
+                    ),
+                },
+            ],
+            temperature=payload.temperature,
+            json_mode=True,
+            response_schema=payload.json_schema,
+        )
+        from doc_intelligence.extraction.structured import _strip_json_fences
+
+        return {"data": json.loads(_strip_json_fences(raw_reply))}
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
 # ------------------------------------------------------------------
 # Search & Chat
 # ------------------------------------------------------------------
@@ -385,6 +592,9 @@ async def search_knowledge_base(
             min_score=request.min_score,
             filters=request.filters,
             max_per_document=request.max_per_document,
+            search_mode=request.search_mode,
+            rerank=request.rerank,
+            expand_neighbors=request.expand_neighbors,
         )
     except Exception as exc:
         _raise_http_error(exc)
@@ -441,34 +651,27 @@ async def _handle_chat(
         temp = request.temperature
 
     if request.stream:
-        await client.get_knowledge_base(kb_id)
-        if request.agent_id is not None:
-            agent = await client.get_agent(request.agent_id)
-            if kb_id not in agent.knowledge_base_ids:
-                raise ValidationError(
-                    f"Knowledge base '{kb_id}' is not configured for agent '{agent.name}'"
-                )
-        if request.conversation_id is not None:
-            await client.get_conversation(
-                request.conversation_id, kb_id=kb_id, agent_id=request.agent_id
-            )
-
+        prepared = await client.rag_service.prepare_chat_stream(
+            knowledge_base_id=kb_id,
+            messages=request.messages,
+            agent_id=request.agent_id,
+            conversation_id=request.conversation_id,
+            use_knowledge_base=use_kb,
+            limit=limit,
+            min_score=min_score,
+            max_per_document=max_per_doc,
+            filters=request.filters,
+            search_mode=request.search_mode,
+            rerank=request.rerank,
+            expand_neighbors=request.expand_neighbors,
+            rewrite_query=request.rewrite_query,
+            llm_provider=request.llm_provider,
+            llm_model=request.llm_model,
+            max_tokens=request.max_tokens,
+            temperature=temp,
+        )
         return _sse_stream_response(
-            lambda: client.chat_stream(
-                kb_id,
-                request.messages,
-                agent_id=request.agent_id,
-                conversation_id=request.conversation_id,
-                use_knowledge_base=use_kb,
-                limit=limit,
-                min_score=min_score,
-                max_per_document=max_per_doc,
-                filters=request.filters,
-                llm_provider=request.llm_provider,
-                llm_model=request.llm_model,
-                max_tokens=request.max_tokens,
-                temperature=temp,
-            )
+            lambda: client.rag_service.execute_prepared_stream(prepared)
         )
 
     return await client.chat(
@@ -481,6 +684,10 @@ async def _handle_chat(
         min_score=min_score,
         max_per_document=max_per_doc,
         filters=request.filters,
+        search_mode=request.search_mode,
+        rerank=request.rerank,
+        expand_neighbors=request.expand_neighbors,
+        rewrite_query=request.rewrite_query,
         llm_provider=request.llm_provider,
         llm_model=request.llm_model,
         max_tokens=request.max_tokens,
@@ -488,7 +695,16 @@ async def _handle_chat(
     )
 
 
-@router.post("/knowledge-bases/{kb_id}/chat", response_model=ChatResponse)
+@router.post(
+    "/knowledge-bases/{kb_id}/chat",
+    response_model=ChatResponse,
+    responses={
+        200: {
+            "description": "ChatResponse JSON, or SSE text/event-stream when stream=true",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def chat_with_knowledge_base(
     kb_id: str,
     request: ChatRequest,
@@ -501,7 +717,16 @@ async def chat_with_knowledge_base(
         _raise_http_error(exc)
 
 
-@router.post("/chat", response_model=ChatResponse)
+@router.post(
+    "/chat",
+    response_model=ChatResponse,
+    responses={
+        200: {
+            "description": "ChatResponse JSON, or SSE text/event-stream when stream=true",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def chat_alias(
     request: ChatRequest,
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
@@ -586,11 +811,15 @@ async def list_agents(
     knowledge_base_id: Optional[str] = Query(
         None, description="Optionally filter agents assigned to a specific KB."
     ),
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
     """List configured agents."""
     try:
-        agents = await client.list_agents(knowledge_base_id=knowledge_base_id)
+        agents = await client.list_agents(
+            knowledge_base_id=knowledge_base_id, limit=limit, offset=offset
+        )
         return AgentListResponse(total=len(agents), agents=agents)
     except Exception as exc:
         _raise_http_error(exc)
@@ -683,7 +912,16 @@ async def unassign_kb_from_agent(
         _raise_http_error(exc)
 
 
-@router.post("/agents/{agent_id}/chat", response_model=ChatResponse)
+@router.post(
+    "/agents/{agent_id}/chat",
+    response_model=ChatResponse,
+    responses={
+        200: {
+            "description": "ChatResponse JSON, or SSE text/event-stream when stream=true",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def chat_with_agent(
     agent_id: str,
     request: AgentChatRequest,
@@ -692,37 +930,29 @@ async def chat_with_agent(
     """Chat with a configured Agent within its assigned knowledge base(s)."""
     try:
         if request.stream:
-            agent = await client.get_agent(agent_id)
-            if (
-                request.knowledge_base_id is not None
-                and request.knowledge_base_id not in agent.knowledge_base_ids
-            ):
-                raise ValidationError(
-                    f"Knowledge base '{request.knowledge_base_id}' is not configured for agent '{agent.name}'"
-                )
-            if request.conversation_id is not None:
-                await client.get_conversation(
-                    request.conversation_id,
-                    kb_id=request.knowledge_base_id,
-                    agent_id=agent_id,
-                )
-
+            prepared = await client.rag_service.prepare_agent_stream(
+                agent_id=agent_id,
+                messages=request.messages,
+                conversation_id=request.conversation_id,
+                knowledge_base_id=request.knowledge_base_id,
+                use_knowledge_base=request.use_knowledge_base,
+                limit=request.limit,
+                min_score=request.min_score,
+                max_per_document=request.max_per_document,
+                filters=request.filters,
+                search_mode=request.search_mode,
+                rerank=request.rerank,
+                expand_neighbors=request.expand_neighbors,
+                rewrite_query=request.rewrite_query,
+                agentic=request.agentic,
+                max_agent_steps=request.max_agent_steps,
+                llm_provider=request.llm_provider,
+                llm_model=request.llm_model,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+            )
             return _sse_stream_response(
-                lambda: client.chat_with_agent_stream(
-                    agent_id,
-                    request.messages,
-                    conversation_id=request.conversation_id,
-                    knowledge_base_id=request.knowledge_base_id,
-                    use_knowledge_base=request.use_knowledge_base,
-                    limit=request.limit,
-                    min_score=request.min_score,
-                    max_per_document=request.max_per_document,
-                    filters=request.filters,
-                    llm_provider=request.llm_provider,
-                    llm_model=request.llm_model,
-                    max_tokens=request.max_tokens,
-                    temperature=request.temperature,
-                )
+                lambda: client.rag_service.execute_prepared_stream(prepared)
             )
 
         return await client.chat_with_agent(
@@ -735,6 +965,12 @@ async def chat_with_agent(
             min_score=request.min_score,
             max_per_document=request.max_per_document,
             filters=request.filters,
+            search_mode=request.search_mode,
+            rerank=request.rerank,
+            expand_neighbors=request.expand_neighbors,
+            rewrite_query=request.rewrite_query,
+            agentic=request.agentic,
+            max_agent_steps=request.max_agent_steps,
             llm_provider=request.llm_provider,
             llm_model=request.llm_model,
             max_tokens=request.max_tokens,
@@ -750,11 +986,15 @@ async def chat_with_agent(
 )
 async def list_agent_conversations(
     agent_id: str,
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
     """List conversations belonging to an agent."""
     try:
-        convs = await client.list_agent_conversations(agent_id)
+        convs = await client.list_agent_conversations(
+            agent_id, limit=limit, offset=offset
+        )
         return ConversationListResponse(
             agent_id=agent_id, total=len(convs), conversations=convs
         )
@@ -773,11 +1013,13 @@ async def list_agent_conversations(
 )
 async def list_kb_conversations(
     kb_id: str,
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
     """List conversations for a knowledge base."""
     try:
-        convs = await client.list_conversations(kb_id)
+        convs = await client.list_conversations(kb_id, limit=limit, offset=offset)
         return ConversationListResponse(
             knowledge_base_id=kb_id, total=len(convs), conversations=convs
         )
@@ -788,11 +1030,15 @@ async def list_kb_conversations(
 @router.get("/conversations/{conversation_id}", response_model=ConversationDetail)
 async def get_conversation(
     conversation_id: str,
+    limit: Optional[int] = Query(None, gt=0, le=500),
+    offset: int = Query(0, ge=0),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
     """Get conversation history by ID."""
     try:
-        return await client.get_conversation(conversation_id)
+        return await client.get_conversation(
+            conversation_id, limit=limit, offset=offset
+        )
     except Exception as exc:
         _raise_http_error(exc)
 

@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from doc_intelligence.utils import utc_now
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,13 +25,14 @@ class ConversationRepository:
         self,
         session: AsyncSession,
         *,
+        conversation_id: Optional[str] = None,
         knowledge_base_id: Optional[str] = None,
         agent_id: Optional[str] = None,
         title: Optional[str] = None,
         metadata: Optional[Dict] = None,
     ) -> Conversation:
         conv = Conversation(
-            id=str(uuid.uuid4()),
+            id=conversation_id or str(uuid.uuid4()),
             knowledge_base_id=knowledge_base_id,
             agent_id=agent_id,
             title=title,
@@ -75,23 +78,39 @@ class ConversationRepository:
         return conv
 
     async def list_by_kb(
-        self, session: AsyncSession, knowledge_base_id: str
+        self,
+        session: AsyncSession,
+        knowledge_base_id: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Conversation]:
         stmt = (
             select(Conversation)
             .filter(Conversation.knowledge_base_id == knowledge_base_id)
             .order_by(Conversation.updated_at.desc())
+            .offset(max(0, offset))
         )
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         return list((await session.execute(stmt)).scalars().all())
 
     async def list_by_agent(
-        self, session: AsyncSession, agent_id: str
+        self,
+        session: AsyncSession,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Conversation]:
         stmt = (
             select(Conversation)
             .filter(Conversation.agent_id == agent_id)
             .order_by(Conversation.updated_at.desc())
+            .offset(max(0, offset))
         )
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         return list((await session.execute(stmt)).scalars().all())
 
     async def add_message(
@@ -104,7 +123,7 @@ class ConversationRepository:
         metadata: Optional[Dict] = None,
     ) -> Message:
         conv = await self.get(session, conversation_id)
-        now = datetime.utcnow()
+        now = utc_now()
         if conv is not None and conv.updated_at is not None and now <= conv.updated_at:
             now = conv.updated_at + timedelta(microseconds=1)
 
@@ -137,13 +156,15 @@ class ConversationRepository:
         session: AsyncSession,
         conversation_id: str,
         limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Message]:
         if limit is not None and limit > 0:
             # Fetch the most recent `limit` messages, then reverse back to chronological order
             stmt = (
                 select(Message)
                 .filter(Message.conversation_id == conversation_id)
-                .order_by(Message.created_at.desc())
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .offset(max(0, offset))
                 .limit(limit)
             )
             rows = list((await session.execute(stmt)).scalars().all())
@@ -153,7 +174,8 @@ class ConversationRepository:
         stmt = (
             select(Message)
             .filter(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at)
+            .order_by(Message.created_at, Message.id)
+            .offset(max(0, offset))
         )
         return list((await session.execute(stmt)).scalars().all())
 
@@ -197,7 +219,7 @@ class ConversationRepository:
                 (Message.conversation_id == first_ts_subq.c.conv_id)
                 & (Message.created_at == first_ts_subq.c.first_ts),
             )
-            .order_by(Message.created_at.asc())
+            .order_by(Message.created_at.asc(), Message.id.asc())
         )
         previews: Dict[str, str] = {}
         for conv_id, snippet in (await session.execute(first_stmt)).all():

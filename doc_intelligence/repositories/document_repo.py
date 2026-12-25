@@ -6,7 +6,7 @@ import logging
 import uuid
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from doc_intelligence.db.models import Chunk, Document
@@ -115,7 +115,13 @@ class DocumentRepository:
         return int((await session.execute(stmt)).scalar() or 0)
 
     async def list_by_kb(
-        self, session: AsyncSession, knowledge_base_id: str
+        self,
+        session: AsyncSession,
+        knowledge_base_id: str,
+        *,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Tuple[Document, int]]:
         counts_subq = (
             select(
@@ -133,10 +139,24 @@ class DocumentRepository:
             )
             .outerjoin(counts_subq, counts_subq.c.doc_id == Document.id)
             .filter(Document.knowledge_base_id == knowledge_base_id)
-            .order_by(Document.uploaded_at.desc())
         )
+        if status is not None:
+            stmt = stmt.filter(Document.status == status)
+        stmt = stmt.order_by(Document.uploaded_at.desc()).offset(max(0, offset))
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         rows = (await session.execute(stmt)).all()
         return [(row[0], int(row[1])) for row in rows]
+
+    async def delete_chunks_by_document(
+        self, session: AsyncSession, document_id: str
+    ) -> int:
+        """Remove all Chunk rows (and cascade embeddings) for a document prior to re-indexing."""
+        res = await session.execute(
+            sa_delete(Chunk).where(Chunk.document_id == document_id)
+        )
+        await session.flush()
+        return int(res.rowcount or 0)
 
     async def get_chunks_by_document(
         self, session: AsyncSession, document_id: str
@@ -144,6 +164,28 @@ class DocumentRepository:
         stmt = (
             select(Chunk)
             .filter(Chunk.document_id == document_id)
+            .order_by(Chunk.chunk_index)
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    async def get_neighbor_chunks(
+        self,
+        session: AsyncSession,
+        document_id: str,
+        chunk_index: int,
+        *,
+        window: int = 1,
+    ) -> List[Chunk]:
+        """Fetch neighboring chunks within `[chunk_index - window, chunk_index + window]`."""
+        if window <= 0:
+            return []
+        stmt = (
+            select(Chunk)
+            .filter(
+                Chunk.document_id == document_id,
+                Chunk.chunk_index >= max(0, chunk_index - window),
+                Chunk.chunk_index <= chunk_index + window,
+            )
             .order_by(Chunk.chunk_index)
         )
         return list((await session.execute(stmt)).scalars().all())

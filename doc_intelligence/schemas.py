@@ -5,7 +5,18 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from doc_intelligence.utils import utc_now
+
+
+def _normalize_optional_provider(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        raise ValueError("Provider name cannot be empty")
+    return cleaned
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -14,15 +25,20 @@ class KnowledgeBaseCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     description: Optional[str] = None
     system_prompt: Optional[str] = None
-    embedding_provider: Optional[Literal["openai", "gemini"]] = None
+    embedding_provider: Optional[str] = None
     embedding_model: Optional[str] = None
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     chunk_size: Optional[int] = Field(default=None, gt=0)
     chunk_overlap: Optional[int] = Field(default=None, ge=0)
     min_chunk_size: Optional[int] = Field(default=None, ge=0)
     chunking_strategy: Optional[Literal["recursive", "llm"]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("embedding_provider", "llm_provider")
+    @classmethod
+    def _validate_providers(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
 
 class KnowledgeBaseUpdate(BaseModel):
@@ -31,13 +47,18 @@ class KnowledgeBaseUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = None
     system_prompt: Optional[str] = None
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     chunk_size: Optional[int] = Field(default=None, gt=0)
     chunk_overlap: Optional[int] = Field(default=None, ge=0)
     min_chunk_size: Optional[int] = Field(default=None, ge=0)
     chunking_strategy: Optional[Literal["recursive", "llm"]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
 
 class KnowledgeBaseInfo(BaseModel):
@@ -75,7 +96,7 @@ class AgentCreate(BaseModel):
         default=None,
         description="List of knowledge base IDs this agent can access.",
     )
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, gt=0)
@@ -85,6 +106,11 @@ class AgentCreate(BaseModel):
     max_per_document: Optional[int] = Field(default=3, ge=1)
     default_filters: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
     def resolved_knowledge_base_ids(self) -> List[str]:
         """Combine knowledge_base_id and knowledge_base_ids without duplicates."""
@@ -106,7 +132,7 @@ class AgentUpdate(BaseModel):
     description: Optional[str] = None
     knowledge_base_id: Optional[str] = None
     knowledge_base_ids: Optional[List[str]] = None
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, gt=0)
@@ -116,6 +142,11 @@ class AgentUpdate(BaseModel):
     max_per_document: Optional[int] = Field(default=None, ge=1)
     default_filters: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
     def resolved_knowledge_base_ids(self) -> Optional[List[str]]:
         """Return updated KB IDs if either knowledge_base_id or knowledge_base_ids was provided."""
@@ -196,7 +227,7 @@ class DocumentChunk(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    """Request parameters for semantic search inside a knowledge base."""
+    """Request parameters for semantic/hybrid search inside a knowledge base."""
 
     query: str = Field(..., min_length=1)
     knowledge_base_id: Optional[str] = None
@@ -204,6 +235,9 @@ class SearchRequest(BaseModel):
     filters: Optional[Dict[str, Any]] = None
     min_score: float = Field(default=0.3, ge=0.0, le=1.0)
     max_per_document: Optional[int] = Field(default=None, ge=1)
+    search_mode: Optional[Literal["vector", "keyword", "hybrid"]] = None
+    rerank: Optional[bool] = None
+    expand_neighbors: int = Field(default=0, ge=0, le=5)
 
 
 class SearchResponse(BaseModel):
@@ -230,6 +264,8 @@ class SourceCitation(BaseModel):
     document_filename: Optional[str] = None
     chunk_id: Optional[str] = None
     chunk_index: Optional[int] = None
+    page_number: Optional[int] = None
+    section_path: Optional[str] = None
     similarity_score: Optional[float] = None
     text_preview: str = ""
 
@@ -247,10 +283,21 @@ class ChatRequest(BaseModel):
     min_score: float = Field(default=0.3, ge=0.0, le=1.0)
     max_per_document: Optional[int] = Field(default=3, ge=1)
     filters: Optional[Dict[str, Any]] = None
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    search_mode: Optional[Literal["vector", "keyword", "hybrid"]] = None
+    rerank: Optional[bool] = None
+    expand_neighbors: int = Field(default=0, ge=0, le=5)
+    rewrite_query: Optional[bool] = None
+    agentic: bool = False
+    max_agent_steps: int = Field(default=4, ge=1, le=10)
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     max_tokens: Optional[int] = Field(default=None, gt=0)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
 
 class AgentChatRequest(BaseModel):
@@ -268,10 +315,21 @@ class AgentChatRequest(BaseModel):
     min_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     max_per_document: Optional[int] = Field(default=None, ge=1)
     filters: Optional[Dict[str, Any]] = None
-    llm_provider: Optional[Literal["openai", "gemini"]] = None
+    search_mode: Optional[Literal["vector", "keyword", "hybrid"]] = None
+    rerank: Optional[bool] = None
+    expand_neighbors: int = Field(default=0, ge=0, le=5)
+    rewrite_query: Optional[bool] = None
+    agentic: bool = False
+    max_agent_steps: int = Field(default=4, ge=1, le=10)
+    llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     max_tokens: Optional[int] = Field(default=None, gt=0)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
 
 class ChatResponse(BaseModel):
@@ -282,9 +340,10 @@ class ChatResponse(BaseModel):
     knowledge_base_id: Optional[str] = None
     knowledge_base_ids: List[str] = Field(default_factory=list)
     agent_id: Optional[str] = None
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=utc_now)
     sources: List[SourceCitation] = Field(default_factory=list)
     usage: Optional[Dict[str, int]] = None
+    latency_ms: Optional[Dict[str, float]] = None
 
 
 class ChatStreamChunk(BaseModel):
@@ -298,6 +357,7 @@ class ChatStreamChunk(BaseModel):
     done: bool = False
     sources: Optional[List[SourceCitation]] = None
     usage: Optional[Dict[str, int]] = None
+    latency_ms: Optional[Dict[str, float]] = None
 
 
 class MessageInfo(BaseModel):
@@ -330,6 +390,36 @@ class ConversationListResponse(BaseModel):
     agent_id: Optional[str] = None
     total: int
     conversations: List[ConversationSummary]
+
+
+class DocumentSummaryResponse(BaseModel):
+    """Structured summary and enrichment metadata for a document."""
+
+    document_id: str
+    knowledge_base_id: str
+    filename: str
+    summary: str
+    document_type: str = "unknown"
+    language: str = "en"
+    key_topics: List[str] = Field(default_factory=list)
+
+
+class StructuredExtractRequest(BaseModel):
+    """Dynamic JSON-schema structured extraction request for REST API."""
+
+    json_schema: Dict[str, Any]
+    document_id: Optional[str] = None
+    knowledge_base_id: Optional[str] = None
+    text: Optional[str] = None
+    instructions: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_provider(v)
 
 
 class ConversationDetail(BaseModel):

@@ -1,5 +1,6 @@
-"""Database engine, models, and vector index for Document Intelligence."""
+"""Database engine, models, and vector index adapters for Document Intelligence."""
 
+from doc_intelligence.db.backends import PgVectorStore, QdrantVectorStore
 from doc_intelligence.db.database import Database, normalize_async_database_url
 from doc_intelligence.db.models import (
     Agent,
@@ -30,6 +31,8 @@ __all__ = [
     "Embedding",
     "KnowledgeBase",
     "Message",
+    "PgVectorStore",
+    "QdrantVectorStore",
     "SQLAlchemyVectorStore",
     "VectorStore",
     "normalize_async_database_url",

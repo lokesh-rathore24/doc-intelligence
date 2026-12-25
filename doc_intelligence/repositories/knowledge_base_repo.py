@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+
+from doc_intelligence.utils import utc_now
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -77,7 +78,11 @@ class KnowledgeBaseRepository:
         return (await session.execute(stmt)).scalar_one_or_none()
 
     async def list_with_counts(
-        self, session: AsyncSession
+        self,
+        session: AsyncSession,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Tuple[KnowledgeBase, int]]:
         counts_subq = (
             select(
@@ -94,7 +99,10 @@ class KnowledgeBaseRepository:
             )
             .outerjoin(counts_subq, counts_subq.c.kb_id == KnowledgeBase.id)
             .order_by(KnowledgeBase.created_at.desc())
+            .offset(max(0, offset))
         )
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         rows = (await session.execute(stmt)).all()
         return [(row[0], int(row[1])) for row in rows]
 
@@ -147,7 +155,7 @@ class KnowledgeBaseRepository:
         if metadata is not None:
             kb.meta_data = metadata
 
-        kb.updated_at = datetime.utcnow()
+        kb.updated_at = utc_now()
         await session.flush()
         logger.debug("Updated knowledge base id=%s name=%s", kb.id, kb.name)
         return kb

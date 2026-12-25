@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
 
+from doc_intelligence.utils import utc_now
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -89,7 +91,7 @@ class AgentRepository:
         session.add(agent)
         await session.flush()
 
-        base_time = datetime.utcnow()
+        base_time = utc_now()
         for idx, kb_id in enumerate(valid_kb_ids):
             session.add(
                 AgentKnowledgeBase(
@@ -132,14 +134,21 @@ class AgentRepository:
         return (await session.execute(stmt)).scalar_one_or_none()
 
     async def list_agents(
-        self, session: AsyncSession, knowledge_base_id: Optional[str] = None
+        self,
+        session: AsyncSession,
+        knowledge_base_id: Optional[str] = None,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Agent]:
         stmt = select(Agent).options(selectinload(Agent.knowledge_base_links))
         if knowledge_base_id is not None:
             stmt = stmt.join(
                 AgentKnowledgeBase, AgentKnowledgeBase.agent_id == Agent.id
             ).filter(AgentKnowledgeBase.knowledge_base_id == knowledge_base_id)
-        stmt = stmt.order_by(Agent.created_at.desc())
+        stmt = stmt.order_by(Agent.created_at.desc()).offset(max(0, offset))
+        if limit is not None and limit > 0:
+            stmt = stmt.limit(limit)
         return list((await session.execute(stmt)).scalars().unique().all())
 
     async def set_knowledge_bases(
@@ -152,7 +161,7 @@ class AgentRepository:
         agent.knowledge_base_links.clear()
         await session.flush()
 
-        base_time = datetime.utcnow()
+        base_time = utc_now()
         for idx, kb_id in enumerate(valid_kb_ids):
             agent.knowledge_base_links.append(
                 AgentKnowledgeBase(
@@ -161,7 +170,7 @@ class AgentRepository:
                     created_at=base_time + timedelta(microseconds=idx),
                 )
             )
-        agent.updated_at = datetime.utcnow()
+        agent.updated_at = utc_now()
         await session.flush()
         logger.debug(
             "Updated agent id=%s knowledge_base_ids=%s",
@@ -180,10 +189,10 @@ class AgentRepository:
                 AgentKnowledgeBase(
                     agent_id=agent.id,
                     knowledge_base_id=kb_id,
-                    created_at=datetime.utcnow(),
+                    created_at=utc_now(),
                 )
             )
-            agent.updated_at = datetime.utcnow()
+            agent.updated_at = utc_now()
             await session.flush()
             logger.debug("Attached kb_id=%s to agent_id=%s", kb_id, agent_id)
         return await self.get_or_raise(session, agent.id)
@@ -195,7 +204,7 @@ class AgentRepository:
         remaining = [link for link in agent.knowledge_base_links if link.knowledge_base_id != kb_id]
         if len(remaining) != len(agent.knowledge_base_links):
             agent.knowledge_base_links[:] = remaining
-            agent.updated_at = datetime.utcnow()
+            agent.updated_at = utc_now()
             await session.flush()
             logger.debug("Detached kb_id=%s from agent_id=%s", kb_id, agent_id)
         return await self.get_or_raise(session, agent.id)
@@ -255,7 +264,7 @@ class AgentRepository:
             await self.set_knowledge_bases(session, agent, knowledge_base_ids)
             return await self.get_or_raise(session, agent.id)
 
-        agent.updated_at = datetime.utcnow()
+        agent.updated_at = utc_now()
         await session.flush()
         logger.debug("Updated agent id=%s name=%s", agent.id, agent.name)
         return await self.get_or_raise(session, agent.id)

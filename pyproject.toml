@@ -77,6 +77,9 @@ all = [
     "doc-intelligence[server,ui,docx,dev]",
 ]
 
+[project.scripts]
+doc-intel = "doc_intelligence.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/lokesh-rathore24/doc-intelligence"
 Repository = "https://github.com/lokesh-rathore24/doc-intelligence"
@@ -85,6 +88,9 @@ Issues = "https://github.com/lokesh-rathore24/doc-intelligence/issues"
 
 [tool.setuptools.packages.find]
 include = ["doc_intelligence*", "app*"]
+
+[tool.setuptools.package-data]
+doc_intelligence = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -92,11 +92,14 @@ def render_search_view(
             **stretch_kwargs(st.form_submit_button),
         )
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         limit = c1.slider("Max Results (limit)", 1, 50, 10)
         min_score = c2.slider("Min Similarity Score", 0.0, 1.0, 0.30, 0.05)
         max_per_doc = c3.number_input(
             "Max Chunks / Doc (0 = unlimited)", min_value=0, max_value=20, value=3
+        )
+        search_mode = c4.selectbox(
+            "Search Mode", options=["hybrid", "vector", "keyword"], index=0
         )
 
         with st.expander("Filters (Optional)", expanded=False):
@@ -136,6 +139,7 @@ def render_search_view(
                     "limit": int(limit),
                     "min_score": float(min_score),
                     "max_per_document": int(max_per_doc) if max_per_doc > 0 else None,
+                    "search_mode": search_mode,
                     "filters": filters or None,
                 }
                 with st.spinner("Searching vector index..."):
@@ -198,9 +202,16 @@ def render_search_view(
 
         with st.container(border=True):
             h1, h2 = st.columns([4, 1.4])
+            page_num = meta.get("page_number")
+            section_path = meta.get("section_path")
+            extra_pills = ""
+            if page_num is not None:
+                extra_pills += f" {pill_html(f'p. {page_num}', 'slate')}"
+            if section_path:
+                extra_pills += f" {pill_html(str(section_path), 'slate')}"
             h1.markdown(
                 f"**#{idx} · {escape_html(fname)}** &nbsp; "
-                f"{pill_html(f'Chunk #{cidx}', 'slate')}",
+                f"{pill_html(f'Chunk #{cidx}', 'slate')}{extra_pills}",
                 unsafe_allow_html=True,
             )
             h2.markdown(

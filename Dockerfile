@@ -23,7 +23,10 @@ COPY app/ ./app/
 COPY sample_data/ ./sample_data/
 RUN uv sync --frozen --no-dev --no-editable --extra server --extra docx
 
-RUN mkdir -p /app/data/uploads
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/data/uploads \
+    && chown -R appuser:appuser /app
+USER appuser
 EXPOSE 8000
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app

@@ -82,10 +82,25 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _cors_settings() -> tuple[list[str], bool]:
+    raw = os.getenv("DOC_INTEL_CORS_ORIGINS", "*").strip()
+    if not raw or raw == "*":
+        return ["*"], False
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    allow_creds = os.getenv("DOC_INTEL_CORS_ALLOW_CREDENTIALS", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return origins or ["*"], allow_creds
+
+
+_cors_origins, _cors_credentials = _cors_settings()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )

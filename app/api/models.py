@@ -22,6 +22,7 @@ from doc_intelligence.schemas import (
     DocumentChunk,
     DocumentInfo,
     DocumentListResponse,
+    DocumentSummaryResponse,
     KnowledgeBaseCreate,
     KnowledgeBaseInfo,
     KnowledgeBaseUpdate,
@@ -29,6 +30,7 @@ from doc_intelligence.schemas import (
     SearchRequest,
     SearchResponse,
     SourceCitation,
+    StructuredExtractRequest,
 )
 
 
@@ -72,6 +74,7 @@ __all__ = [
     "DocumentChunk",
     "DocumentInfo",
     "DocumentListResponse",
+    "DocumentSummaryResponse",
     "KnowledgeBaseCreate",
     "KnowledgeBaseInfo",
     "KnowledgeBaseListResponse",
@@ -80,5 +83,6 @@ __all__ = [
     "SearchRequest",
     "SearchResponse",
     "SourceCitation",
+    "StructuredExtractRequest",
     "UploadDocumentsResponse",
 ]
