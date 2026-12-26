@@ -124,7 +124,11 @@ with st.sidebar:
     version_str = f"v{health_data['version']}" if health_data.get("version") else ""
     dot_cls = "di-dot-ok" if health_ok else "di-dot-err"
     status_label = f"Connected {version_str}".strip() if health_ok else "API Offline"
-    host_short = base_url.replace("http://", "").replace("https://", "")
+    host_short = (
+        "Open Embedded"
+        if health_ok and st.session_state.get("_embedded_api_active")
+        else base_url.replace("http://", "").replace("https://", "")
+    )
     st.markdown(
         f"""
         <div class="di-status-row">

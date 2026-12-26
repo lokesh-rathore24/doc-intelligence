@@ -76,6 +76,7 @@ class _FakeBackend:
         self.agents: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.requests_log: List[tuple] = []
+        self.payloads_log: List[tuple] = []
 
     def seed_kb(self, kb_id: str = "kb-1", name: str = "Platform Docs") -> Dict[str, Any]:
         kb = {
@@ -165,6 +166,8 @@ class _FakeBackend:
 
     def handle_request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
         self.requests_log.append((method, url))
+        if "json" in kwargs and kwargs["json"] is not None:
+            self.payloads_log.append((method, url, kwargs["json"]))
         if not self.online:
             raise requests.exceptions.ConnectionError("Connection refused")
 
@@ -245,6 +248,40 @@ class _FakeBackend:
             kb_id, doc_id = parts[-3], parts[-1]
             self.docs[kb_id] = [d for d in self.docs.get(kb_id, []) if d["id"] != doc_id]
             return _FakeResponse(json_data={"deleted": True, "id": doc_id, "resource": "document"})
+
+        if method == "POST" and path.endswith("/reindex"):
+            kb_id = path.split("/")[-2]
+            docs = self.docs.get(kb_id, [])
+            return _FakeResponse(
+                json_data={"knowledge_base_id": kb_id, "total": len(docs), "documents": docs}
+            )
+
+        if method == "POST" and path.endswith("/reprocess"):
+            parts = path.split("/")
+            kb_id, doc_id = parts[-4], parts[-2]
+            doc = next(d for d in self.docs[kb_id] if d["id"] == doc_id)
+            return _FakeResponse(json_data=doc)
+
+        if method == "POST" and path.endswith("/summarize"):
+            parts = path.split("/")
+            kb_id, doc_id = parts[-4], parts[-2]
+            return _FakeResponse(
+                json_data={
+                    "document_id": doc_id,
+                    "knowledge_base_id": kb_id,
+                    "filename": "platform_overview.md",
+                    "summary": "Platform overview summary.",
+                    "document_type": "guide",
+                    "language": "en",
+                    "key_topics": ["rag", "search"],
+                    "persisted": True,
+                }
+            )
+
+        if method == "POST" and path == "/api/v1/documents/extract":
+            return _FakeResponse(
+                json_data={"data": {"title": "Platform Guide", "key_points": ["Hybrid RAG"]}}
+            )
 
         if method == "POST" and path.endswith("/search"):
             kb_id = path.split("/")[-2]
@@ -627,3 +664,83 @@ def test_streamlit_start_builtin_api_button(monkeypatch: pytest.MonkeyPatch) -> 
     assert at.session_state["api_base_url"] == "http://127.0.0.1:18088"
     assert at.session_state["_embedded_api_active"] is True
     assert any("Embedded KB" in m.value for m in at.markdown)
+
+
+def test_streamlit_open_landing_rag_controls_and_doc_ai_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeBackend(online=True)
+    _install_backend(monkeypatch, backend)
+
+    # 1. Empty workspace shows Open Landing Hero & Quickstart button
+    at = AppTest.from_file(STREAMLIT_APP_PATH)
+    at.run(timeout=15)
+    assert not at.exception
+    assert any("Open Document Intelligence Studio" in m.value for m in at.markdown)
+
+    demo_btn = [b for b in at.main.button if b.label == "Try Quickstart Demo KB"][0]
+    demo_btn.click().run(timeout=15)
+    assert not at.exception
+    assert any(kb["name"] == "Quickstart Demo KB" for kb in backend.kbs.values())
+
+    # 2. Advanced RAG controls in Chat are forwarded in /chat payload
+    at.session_state["chat_search_mode"] = "vector"
+    at.session_state["chat_rerank"] = True
+    at.session_state["chat_expand_neighbors"] = 2
+    at.session_state["chat_rewrite_query"] = True
+    at.session_state["chat_agentic"] = True
+    at.session_state["chat_max_agent_steps"] = 6
+    at.chat_input[0].set_value("Explain hybrid search").run(timeout=15)
+    assert not at.exception
+    chat_payload = [
+        p for m, u, p in backend.payloads_log if m == "POST" and u.endswith("/chat")
+    ][-1]
+    assert chat_payload["search_mode"] == "vector"
+    assert chat_payload["rerank"] is True
+    assert chat_payload["expand_neighbors"] == 2
+    assert chat_payload["rewrite_query"] is True
+    assert chat_payload["agentic"] is True
+    assert chat_payload["max_agent_steps"] == 6
+
+    # 3. Search view forwards rerank & expand_neighbors
+    search_nav = [b for b in at.sidebar.button if b.label == "Search"][0]
+    search_nav.click().run(timeout=15)
+    assert not at.exception
+    rerank_toggle = [t for t in at.main.toggle if t.label == "Rerank Results"][0]
+    rerank_toggle.set_value(True)
+    neighbors_slider = [
+        s for s in at.main.slider if s.label == "Neighbor Context Window"
+    ][0]
+    neighbors_slider.set_value(1)
+    query_input = [t for t in at.main.text_input if t.label == "Search Query"][0]
+    query_input.set_value("Hybrid RAG")
+    [b for b in at.main.button if b.label == "Search"][0].click().run(timeout=15)
+    assert not at.exception
+    search_payload = [
+        p for m, u, p in backend.payloads_log if m == "POST" and u.endswith("/search")
+    ][-1]
+    assert search_payload["rerank"] is True
+    assert search_payload["expand_neighbors"] == 1
+
+    # 4. Documents view exposes valid OCR options + Reindex, Summarize, Reprocess, Extract JSON
+    doc_nav = [b for b in at.sidebar.button if b.label == "Documents"][0]
+    doc_nav.click().run(timeout=15)
+    assert not at.exception
+    ocr_box = [s for s in at.main.selectbox if "OCR Strategy" in s.label][0]
+    assert ocr_box.options == ["auto", "always", "never"]
+
+    [b for b in at.main.button if b.label == "AI Summarize & Tag"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any("Platform overview summary." in i.value for i in at.info)
+
+    [b for b in at.main.button if b.label == "Run Structured Extraction"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any(u.endswith("/api/v1/documents/extract") for _, u in backend.requests_log)
+
+    [b for b in at.main.button if b.label == "Reindex KB"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any(u.endswith("/reindex") for _, u in backend.requests_log)
+
+    [b for b in at.main.button if b.label == "Reprocess Document"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any(u.endswith("/reprocess") for _, u in backend.requests_log)

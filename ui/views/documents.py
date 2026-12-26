@@ -38,8 +38,9 @@ def _upload_files_to_kb(
     metadata_text: str,
     async_process: bool,
     deduplicate: bool,
-    ocr_strategy: str = "none",
+    ocr_strategy: str = "auto",
     vision_extraction: bool = False,
+    auto_enrich: bool = False,
 ) -> bool:
     parsed_meta, meta_err = parse_json_object(metadata_text)
     if meta_err:
@@ -51,10 +52,12 @@ def _upload_files_to_kb(
         form_data["chunking_strategy"] = chunking_strategy
     if parsed_meta is not None:
         form_data["metadata"] = json.dumps(parsed_meta)
-    if ocr_strategy != "none":
+    if ocr_strategy in ("auto", "always", "never"):
         form_data["ocr_strategy"] = ocr_strategy
     if vision_extraction:
         form_data["vision_extraction"] = "true"
+    if auto_enrich:
+        form_data["auto_enrich"] = "true"
 
     with st.spinner(f"Ingesting {len(files_payload)} document(s)..."):
         res = api_request(
@@ -145,7 +148,7 @@ def render_documents_view(
     )
 
     st.write("")
-    nav_cols = st.columns([1, 1, 3])
+    nav_cols = st.columns([1.15, 1.25, 1.15, 2.45])
     if nav_cols[0].button(
         "Chat with KB",
         key="docs_to_chat_btn",
@@ -163,6 +166,26 @@ def render_documents_view(
     ):
         st.session_state.active_view = "Search"
         st.rerun()
+    if docs_in_kb and nav_cols[2].button(
+        "Reindex KB",
+        key="docs_reindex_kb_btn",
+        help="Re-chunk and re-embed all ready documents in this KB",
+        **icon_kwargs(st.button, ":material/sync:"),
+        **stretch_kwargs(st.button),
+    ):
+        with st.spinner("Reindexing Knowledge Base..."):
+            reindexed = api_request(
+                base_url,
+                "POST",
+                f"/api/v1/knowledge-bases/{active_kb['id']}/reindex",
+                timeout=180,
+            )
+        if reindexed is not None:
+            set_flash_toast(
+                f"Reindexed {reindexed.get('total', 0)} document(s)",
+                icon=":material/sync:",
+            )
+            st.rerun()
 
     if processing_count:
         p1, p2 = centered_columns([4, 1.3])
@@ -216,10 +239,10 @@ def render_documents_view(
                     placeholder='{"team": "platform", "source": "handbook"}',
                     key="upload_meta_opt",
                 )
-                o1, o2 = st.columns(2)
+                o1, o2, o3 = st.columns(3)
                 up_ocr = o1.selectbox(
                     "OCR Strategy (PDF/Image)",
-                    options=["none", "auto", "always"],
+                    options=["auto", "always", "never"],
                     index=0,
                     key="upload_ocr_opt",
                 )
@@ -227,6 +250,11 @@ def render_documents_view(
                     "Vision LLM fallback",
                     value=False,
                     key="upload_vision_opt",
+                )
+                up_enrich = o3.toggle(
+                    "Auto-enrich (AI summary & tags)",
+                    value=False,
+                    key="upload_enrich_opt",
                 )
 
             if st.button(
@@ -253,6 +281,7 @@ def render_documents_view(
                     deduplicate=up_dedup,
                     ocr_strategy=up_ocr,
                     vision_extraction=up_vision,
+                    auto_enrich=up_enrich,
                 ):
                     st.rerun()
 
@@ -334,7 +363,29 @@ def render_documents_view(
     ]
 
     if failed_count and status_filter == "All":
-        st.warning(f"{failed_count} document(s) failed indexing. Expand details below to inspect error messages.")
+        f_warn, f_btn = centered_columns([4, 1.3])
+        f_warn.warning(
+            f"{failed_count} document(s) failed indexing. Expand details below or retry failed jobs."
+        )
+        if f_btn.button(
+            "Retry Failed",
+            key="retry_failed_docs_btn",
+            **icon_kwargs(st.button, ":material/replay:"),
+            **stretch_kwargs(st.button),
+        ):
+            with st.spinner("Retrying failed documents..."):
+                retried = api_request(
+                    base_url,
+                    "POST",
+                    f"/api/v1/knowledge-bases/{active_kb['id']}/documents/retry-failed",
+                    timeout=180,
+                )
+            if retried is not None:
+                set_flash_toast(
+                    f"Retried {retried.get('total', 0)} failed document(s)",
+                    icon=":material/replay:",
+                )
+                st.rerun()
 
     if not filtered_docs:
         st.info("No documents match the current filter.")
@@ -373,12 +424,130 @@ def render_documents_view(
                     st.error(f"Error: {doc['error_message']}")
 
                 meta = doc.get("metadata") or {}
-                with st.expander("Document Details & Metadata", expanded=False):
+                with st.expander("Document Details, AI Actions & Metadata", expanded=False):
                     d_cols = st.columns(3)
                     d_cols[0].caption(f"**ID:** `{doc_id}`")
                     d_cols[1].caption(f"**MIME:** `{doc.get('content_type') or 'unknown'}`")
                     short_hash = (doc.get("content_hash") or "")[:12] or "—"
                     d_cols[2].caption(f"**SHA-256:** `{short_hash}`")
+
+                    ai_cols = st.columns(2)
+                    if ai_cols[0].button(
+                        "AI Summarize & Tag",
+                        key=f"doc_sum_btn_{doc_id}",
+                        **icon_kwargs(st.button, ":material/auto_awesome:"),
+                        **stretch_kwargs(st.button),
+                    ):
+                        with st.spinner(f"Summarizing {fname}..."):
+                            summary_res = api_request(
+                                base_url,
+                                "POST",
+                                f"/api/v1/knowledge-bases/{active_kb['id']}/documents/{doc_id}/summarize",
+                                timeout=90,
+                            )
+                        if summary_res:
+                            summaries = dict(st.session_state.get("_doc_summaries") or {})
+                            summaries[doc_id] = summary_res
+                            st.session_state._doc_summaries = summaries
+
+                    if ai_cols[1].button(
+                        "Reprocess Document",
+                        key=f"doc_reproc_btn_{doc_id}",
+                        **icon_kwargs(st.button, ":material/refresh:"),
+                        **stretch_kwargs(st.button),
+                    ):
+                        with st.spinner(f"Reprocessing {fname}..."):
+                            reproc_res = api_request(
+                                base_url,
+                                "POST",
+                                f"/api/v1/knowledge-bases/{active_kb['id']}/documents/{doc_id}/reprocess",
+                                timeout=180,
+                            )
+                        if reproc_res:
+                            set_flash_toast(
+                                f"Reprocessed '{fname}'",
+                                icon=":material/check_circle:",
+                            )
+                            st.rerun()
+
+                    cached_summary = (st.session_state.get("_doc_summaries") or {}).get(
+                        doc_id
+                    )
+                    if cached_summary:
+                        st.info(cached_summary.get("summary") or "No summary returned.")
+                        topics = cached_summary.get("key_topics") or []
+                        topic_pills = " ".join(pill_html(t, "indigo") for t in topics)
+                        meta_pills = (
+                            f"{pill_html(cached_summary.get('document_type', 'unknown'), 'slate')} "
+                            f"{pill_html(cached_summary.get('language', 'en'), 'slate')} "
+                            f"{topic_pills}"
+                        )
+                        st.markdown(
+                            f'<div class="di-pills">{meta_pills}</div>',
+                            unsafe_allow_html=True,
+                        )
+
+                    with st.container(border=True):
+                        st.markdown("**Extract Structured JSON**")
+                        default_schema = json.dumps(
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "key_points": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                            },
+                            indent=2,
+                        )
+                        ext_schema_raw = st.text_area(
+                            "Target JSON Schema",
+                            value=default_schema,
+                            height=110,
+                            key=f"extract_schema_{doc_id}",
+                        )
+                        ext_instr = st.text_input(
+                            "Instructions (optional)",
+                            placeholder="e.g. Extract SLA targets and owners",
+                            key=f"extract_instr_{doc_id}",
+                        )
+                        if st.button(
+                            "Run Structured Extraction",
+                            key=f"run_extract_btn_{doc_id}",
+                            **icon_kwargs(st.button, ":material/data_object:"),
+                        ):
+                            parsed_schema, schema_err = parse_json_object(ext_schema_raw)
+                            if schema_err or not parsed_schema:
+                                st.error(schema_err or "Provide a valid JSON Schema object.")
+                            else:
+                                with st.spinner("Extracting structured fields..."):
+                                    ext_res = api_request(
+                                        base_url,
+                                        "POST",
+                                        "/api/v1/documents/extract",
+                                        json={
+                                            "document_id": doc_id,
+                                            "knowledge_base_id": active_kb["id"],
+                                            "json_schema": parsed_schema,
+                                            "instructions": ext_instr.strip() or None,
+                                        },
+                                        timeout=120,
+                                    )
+                                if ext_res and "data" in ext_res:
+                                    extracted_map = dict(
+                                        st.session_state.get("_doc_extracted") or {}
+                                    )
+                                    extracted_map[doc_id] = ext_res["data"]
+                                    st.session_state._doc_extracted = extracted_map
+
+                        cached_ext = (st.session_state.get("_doc_extracted") or {}).get(
+                            doc_id
+                        )
+                        if cached_ext is not None:
+                            st.json(cached_ext)
+
                     if meta:
                         st.json(meta)
 

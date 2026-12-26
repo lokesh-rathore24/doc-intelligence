@@ -267,7 +267,7 @@ async def test_gemini_batch_limit_safety_block_and_anthropic_and_openai_reasonin
     assert len(vecs) == 150
     assert embed_batches == [100, 50]
     with pytest.raises(ProviderError, match="SAFETY"):
-        await gem.chat_complete(model="gemini-2.5-flash", messages=[{"role": "user", "content": "x"}])
+        await gem.chat_complete(model="gemini-3.5-flash-lite", messages=[{"role": "user", "content": "x"}])
     await gem.close()
 
     # 2. Anthropic provider
@@ -1060,7 +1060,7 @@ async def test_review_hardening_security_providers_rag_and_api(
     gem_http = httpx.AsyncClient(transport=httpx.MockTransport(_gem_handler))
     gem = GeminiProvider(api_key="gk", http_client=gem_http)
     await gem.chat_complete(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         messages=[{"role": "user", "content": "Extract"}],
         json_mode=True,
         response_schema={

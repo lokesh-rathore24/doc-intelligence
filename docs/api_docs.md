@@ -123,7 +123,7 @@ Interactive Swagger/OpenAPI UI: `GET /docs`
       "system_prompt": "You are a helpful product specialist. Cite exact guides.",
       "knowledge_base_ids": ["<kb_id>"],
       "llm_provider": "gemini",
-      "llm_model": "gemini-2.5-flash",
+      "llm_model": "gemini-3.5-flash-lite",
       "temperature": 0.3,
       "use_knowledge_base": true,
       "retrieval_limit": 10,

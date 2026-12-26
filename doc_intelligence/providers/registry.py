@@ -15,7 +15,7 @@ SUPPORTED_PROVIDERS: Tuple[str, ...] = ("openai", "gemini", "anthropic")
 
 DEFAULT_LLM_MODELS: Dict[str, str] = {
     "openai": "gpt-4o-mini",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash-lite",
     "anthropic": "claude-sonnet-4-20250514",
 }
 

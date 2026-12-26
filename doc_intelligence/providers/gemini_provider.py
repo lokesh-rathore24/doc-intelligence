@@ -292,7 +292,7 @@ class GeminiProvider(BaseModelProvider):
     supports_vision = True
     supports_tools = True
     max_embed_batch_size = _GEMINI_MAX_EMBED_BATCH
-    default_llm_model = "gemini-2.5-flash"
+    default_llm_model = "gemini-3.5-flash-lite"
     default_embedding_model = "gemini-embedding-001"
 
     def __init__(

@@ -102,7 +102,10 @@ def render_search_view(
             "Search Mode", options=["hybrid", "vector", "keyword"], index=0
         )
 
-        with st.expander("Filters (Optional)", expanded=False):
+        with st.expander("Filters & Reranking (Optional)", expanded=False):
+            r1, r2 = st.columns(2)
+            rerank_hits = r1.toggle("Rerank Results", value=False)
+            expand_neighbors = r2.slider("Neighbor Context Window", 0, 3, 0, 1)
             f1, f2 = st.columns(2)
             selected_docs = f1.multiselect(
                 "Filter to Specific Document(s)",
@@ -140,6 +143,8 @@ def render_search_view(
                     "min_score": float(min_score),
                     "max_per_document": int(max_per_doc) if max_per_doc > 0 else None,
                     "search_mode": search_mode,
+                    "rerank": bool(rerank_hits),
+                    "expand_neighbors": int(expand_neighbors),
                     "filters": filters or None,
                 }
                 with st.spinner("Searching vector index..."):

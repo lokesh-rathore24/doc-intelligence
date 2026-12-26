@@ -114,11 +114,13 @@ section[data-testid="stSidebar"] .block-container {
 
 /* Context / Page Hero Banner */
 .di-banner {
-    padding: 1rem 1.2rem;
-    border-radius: 12px;
-    border: 1px solid rgba(128, 128, 128, 0.20);
-    background: var(--secondary-background-color);
-    margin-bottom: 0.9rem;
+    padding: 1.05rem 1.25rem;
+    border-radius: 14px;
+    border: 1px solid rgba(79, 70, 229, 0.16);
+    border-top: 3px solid #4F46E5;
+    background: linear-gradient(135deg, rgba(79, 70, 229, 0.06) 0%, var(--secondary-background-color) 70%);
+    margin-bottom: 0.95rem;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
 }
 .di-banner-top {
     display: flex;
@@ -284,10 +286,74 @@ section[data-testid="stSidebar"] .block-container {
 
 /* Metric Mini Grid */
 .di-metric-card {
-    padding: 0.75rem 0.9rem;
-    border-radius: 10px;
+    padding: 0.8rem 0.95rem;
+    border-radius: 12px;
     border: 1px solid rgba(128, 128, 128, 0.20);
     background: var(--secondary-background-color);
+    transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.di-metric-card:hover {
+    border-color: rgba(79, 70, 229, 0.40);
+}
+.di-hero {
+    padding: 1.35rem 1.45rem;
+    border-radius: 16px;
+    border: 1px solid rgba(79, 70, 229, 0.20);
+    background: linear-gradient(135deg, rgba(79, 70, 229, 0.09) 0%, rgba(16, 185, 129, 0.06) 100%);
+    margin-bottom: 1rem;
+}
+.di-hero-kicker {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #4F46E5;
+    margin-bottom: 0.25rem;
+}
+.di-hero-title {
+    font-size: 1.45rem;
+    font-weight: 700;
+    color: var(--text-color);
+    margin: 0 0 0.35rem 0;
+}
+.di-hero-sub {
+    font-size: 0.92rem;
+    opacity: 0.82;
+    color: var(--text-color);
+    margin: 0;
+    line-height: 1.5;
+}
+.di-step-card {
+    padding: 0.85rem 1rem;
+    border-radius: 12px;
+    border: 1px solid rgba(128, 128, 128, 0.20);
+    background: var(--secondary-background-color);
+    height: 100%;
+}
+.di-step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    background: #4F46E5;
+    color: #FFFFFF;
+    font-size: 0.74rem;
+    font-weight: 700;
+    margin-right: 0.4rem;
+}
+.di-step-title {
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--text-color);
+}
+.di-step-body {
+    font-size: 0.82rem;
+    opacity: 0.78;
+    color: var(--text-color);
+    margin-top: 0.35rem;
+    line-height: 1.45;
 }
 .di-metric-label {
     font-size: 0.74rem;

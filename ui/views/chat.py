@@ -14,6 +14,7 @@ from ui.components import (
     render_sources,
     render_usage_footer,
     reset_chat_state,
+    set_flash_toast,
     stretch_kwargs,
     sync_chat_settings_for_target,
 )
@@ -93,11 +94,44 @@ def _render_parameters_popover(
 
         if st.session_state.chat_use_kb:
             st.divider()
-            st.markdown("**Retrieval Tuning**")
+            st.markdown("**Retrieval & Strategy**")
             st.session_state.chat_limit = int(min(100, max(1, st.session_state.chat_limit)))
             st.session_state.chat_max_per_doc = int(
                 min(50, max(1, st.session_state.chat_max_per_doc))
             )
+            st.selectbox(
+                "Search Mode",
+                options=["hybrid", "vector", "keyword"],
+                key="chat_search_mode",
+            )
+            s1, s2 = st.columns(2)
+            s1.toggle("Rerank Results", key="chat_rerank")
+            s2.toggle("Rewrite Query", key="chat_rewrite_query")
+            st.slider(
+                "Neighbor Context Window",
+                0,
+                3,
+                step=1,
+                key="chat_expand_neighbors",
+                help="Include adjacent chunks before and after each matched passage.",
+            )
+            a1, a2 = st.columns(2)
+            a1.toggle(
+                "Agentic Research",
+                key="chat_agentic",
+                help="Allow multi-step tool-calling search across documents before answering.",
+            )
+            if st.session_state.chat_agentic:
+                a2.slider(
+                    "Max Steps",
+                    1,
+                    8,
+                    step=1,
+                    key="chat_max_agent_steps",
+                )
+
+            st.divider()
+            st.markdown("**Retrieval Tuning**")
             st.slider("Max retrieved chunks (limit)", 1, 100, step=1, key="chat_limit")
             r1, r2 = st.columns(2)
             r1.slider(
@@ -177,12 +211,104 @@ def render_chat_view(
     mode = st.session_state.chat_mode
 
     if mode == "Knowledge Base" and not active_kb:
+        st.markdown(
+            """
+            <div class="di-hero">
+                <div class="di-hero-kicker">Open Document Intelligence Studio</div>
+                <h1 class="di-hero-title">Turn Your Documents Into Searchable AI Knowledge</h1>
+                <p class="di-hero-sub">
+                    Create an isolated Knowledge Base, upload PDFs, Markdown, Office docs, or images,
+                    and chat with grounded citations — open and ready out of the box.
+                </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        s1, s2, s3 = st.columns(3)
+        s1.markdown(
+            """
+            <div class="di-step-card">
+                <div><span class="di-step-num">1</span><span class="di-step-title">Create Knowledge Base</span></div>
+                <div class="di-step-body">Pick your LLM and embedding provider (Gemini, OpenAI, or custom endpoint).</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        s2.markdown(
+            """
+            <div class="di-step-card">
+                <div><span class="di-step-num">2</span><span class="di-step-title">Upload or Paste Docs</span></div>
+                <div class="di-step-body">Automatic text extraction, smart chunking, OCR, and vector indexing.</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        s3.markdown(
+            """
+            <div class="di-step-card">
+                <div><span class="di-step-num">3</span><span class="di-step-title">Chat &amp; Research</span></div>
+                <div class="di-step-body">Hybrid search, reranking, multi-step agentic RAG, and source citations.</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.write("")
         render_empty_state(
             "No Knowledge Base Selected",
-            "Create a knowledge base and upload documents to start asking grounded questions.",
+            "Create a knowledge base and upload documents to start asking grounded questions, or spin up a sample workspace below.",
         )
-        c1, c2, c3 = st.columns([1, 2, 1])
-        if c2.button(
+        b_left, b_demo, b_manage, b_right = st.columns([0.5, 2, 2, 0.5])
+        if b_demo.button(
+            "Try Quickstart Demo KB",
+            type="secondary",
+            key="quickstart_demo_kb_btn",
+            **icon_kwargs(st.button, ":material/bolt:"),
+            **stretch_kwargs(st.button),
+        ):
+            created = api_request(
+                base_url,
+                "POST",
+                "/api/v1/knowledge-bases",
+                json={
+                    "name": "Quickstart Demo KB",
+                    "description": "Open sample workspace created from the landing studio.",
+                },
+            )
+            if created:
+                sample_note = (
+                    "# Document Intelligence Platform Overview\n\n"
+                    "Document Intelligence provides multi-tenant Knowledge Bases, hybrid semantic + keyword retrieval, "
+                    "configurable AI Agents, structured JSON extraction, and full source citations.\n\n"
+                    "## Key Capabilities\n"
+                    "- **Hybrid Search**: Combines vector cosine similarity with BM25 lexical matching via Reciprocal Rank Fusion.\n"
+                    "- **Agentic RAG**: Supports multi-step tool-calling research across one or multiple Knowledge Bases.\n"
+                    "- **Formats Supported**: PDF, DOCX, Markdown, HTML, CSV, JSON, YAML, plain text, and images."
+                )
+                api_request(
+                    base_url,
+                    "POST",
+                    f"/api/v1/knowledge-bases/{created['id']}/documents",
+                    files=[
+                        (
+                            "files",
+                            (
+                                "platform_overview.md",
+                                sample_note.encode("utf-8"),
+                                "text/markdown",
+                            ),
+                        )
+                    ],
+                )
+                st.session_state.selected_kb_id = created["id"]
+                st.session_state.chat_mode = "Knowledge Base"
+                reset_chat_state()
+                set_flash_toast(
+                    "Created 'Quickstart Demo KB' with sample guide!",
+                    icon=":material/bolt:",
+                )
+                st.rerun()
+
+        if b_manage.button(
             "Create or Manage Knowledge Bases",
             type="primary",
             **icon_kwargs(st.button, ":material/library_books:"),
@@ -230,6 +356,12 @@ def render_chat_view(
             pills.append(
                 (f"Filtered: {len(st.session_state.chat_doc_filter)} doc(s)", "indigo")
             )
+        if st.session_state.chat_use_kb:
+            pills.append((f"Search: {st.session_state.chat_search_mode}", "slate"))
+        if st.session_state.chat_agentic:
+            pills.append(("Agentic Mode", "indigo"))
+        if st.session_state.chat_rerank:
+            pills.append(("Rerank On", "indigo"))
         render_banner(
             active_kb["name"],
             subtitle=active_kb.get("description"),
@@ -273,6 +405,8 @@ def render_chat_view(
                 "indigo" if st.session_state.chat_use_kb else "slate",
             ),
         ]
+        if st.session_state.chat_agentic:
+            pills.append(("Agentic Mode", "indigo"))
         render_banner(
             active_agent["name"],
             subtitle=active_agent.get("description"),
@@ -432,6 +566,12 @@ def render_chat_view(
         "limit": int(st.session_state.chat_limit),
         "min_score": float(st.session_state.chat_min_score),
         "max_per_document": int(st.session_state.chat_max_per_doc),
+        "search_mode": str(st.session_state.chat_search_mode or "hybrid"),
+        "rerank": bool(st.session_state.chat_rerank),
+        "expand_neighbors": int(st.session_state.chat_expand_neighbors or 0),
+        "rewrite_query": bool(st.session_state.chat_rewrite_query),
+        "agentic": bool(st.session_state.chat_agentic),
+        "max_agent_steps": int(st.session_state.chat_max_agent_steps or 4),
     }
 
     if mode == "Knowledge Base" and use_kb and st.session_state.chat_doc_filter:

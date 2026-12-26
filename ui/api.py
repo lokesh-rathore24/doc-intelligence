@@ -39,7 +39,7 @@ DEFAULT_PROVIDER_MODELS: Dict[str, Dict[str, str]] = {
         "embedding": "text-embedding-3-small",
     },
     "gemini": {
-        "llm": "gemini-2.5-flash",
+        "llm": "gemini-3.5-flash-lite",
         "embedding": "gemini-embedding-001",
     },
     "anthropic": {

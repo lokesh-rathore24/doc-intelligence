@@ -1157,7 +1157,7 @@ def test_provider_config_and_model_inference(monkeypatch):
         default_llm_provider="gemini",
         default_embedding_provider="gemini",
     )
-    assert cfg.default_llm_model == "gemini-2.5-flash"
+    assert cfg.default_llm_model == "gemini-3.5-flash-lite"
     assert cfg.default_embedding_model == "gemini-embedding-001"
 
     monkeypatch.setenv("GOOGLE_API_KEY", "g-key")
@@ -1200,7 +1200,7 @@ async def test_gemini_provider_full_rag_llm_chunking_and_cross_provider(tmp_path
         assert kb_gemini.embedding_provider == "gemini"
         assert kb_gemini.embedding_model == "gemini-embedding-001"
         assert kb_gemini.llm_provider == "gemini"
-        assert kb_gemini.llm_model == "gemini-2.5-flash"
+        assert kb_gemini.llm_model == "gemini-3.5-flash-lite"
 
         doc = await client.upload_text(
             kb_gemini.id,
@@ -1319,7 +1319,7 @@ async def test_fastapi_multi_provider_routes(tmp_path: Path):
             assert kb_resp.status_code == 201
             kb_id = kb_resp.json()["id"]
             assert kb_resp.json()["embedding_model"] == "gemini-embedding-001"
-            assert kb_resp.json()["llm_model"] == "gemini-2.5-flash"
+            assert kb_resp.json()["llm_model"] == "gemini-3.5-flash-lite"
 
             ag_resp = await http.post(
                 "/api/v1/agents",

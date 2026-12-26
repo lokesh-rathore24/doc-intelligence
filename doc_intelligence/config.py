@@ -16,7 +16,8 @@ from doc_intelligence.providers.registry import (
     infer_provider_from_model,
 )
 
-load_dotenv()
+if os.getenv("DOC_INTEL_DISABLE_DOTENV", "").lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 
 def _parse_bool(value: Optional[str], default: bool) -> bool:

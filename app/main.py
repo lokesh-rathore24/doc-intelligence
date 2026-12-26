@@ -20,7 +20,8 @@ from doc_intelligence import (
     redact_database_url,
 )
 
-load_dotenv()
+if os.getenv("DOC_INTEL_DISABLE_DOTENV", "").lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 configure_logging(configure_root=True)
 logger = logging.getLogger(__name__)

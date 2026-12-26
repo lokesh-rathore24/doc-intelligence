@@ -75,7 +75,7 @@ Document Intelligence System Architecture
 │  └─────────────────────────────┘  │  │    chunks, embeddings,               │
 │  ┌─────────────────────────────┐  │  │    conversations, messages           │
 │  │ Google Gemini (v1beta REST) │  │  ├──────────────────────────────────────┤
-│  │ - gemini-2.5-flash          │  │  │  Local File Storage (optional)       │
+│  │ - gemini-3.5-flash-lite     │  │  │  Local File Storage (optional)       │
 │  │ - gemini-embedding-001      │  │  │  - DOC_INTEL_STORAGE_DIR/<kb_id>/... │
 │  └─────────────────────────────┘  │  │    (or memory:// when disabled)      │
 └───────────────────────────────────┘  └──────────────────────────────────────┘

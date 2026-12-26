@@ -158,7 +158,7 @@ Both `DocIntelligence` and `AsyncDocIntelligence` expose the same methods (sync 
 ### Knowledge Bases
 
 - `create_knowledge_base(name, *, description=None, system_prompt=None, embedding_provider=None, embedding_model=None, llm_provider=None, llm_model=None, chunk_size=None, chunk_overlap=None, min_chunk_size=None, chunking_strategy=None, metadata=None) -> KnowledgeBaseInfo`
-  - Built-in providers: `"openai"` (defaults: `gpt-4o-mini`, `text-embedding-3-small`), `"gemini"` (defaults: `gemini-2.5-flash`, `gemini-embedding-001`), and `"anthropic"` (default LLM: `claude-sonnet-4-20250514`), plus any custom provider registered on `provider_registry`. Provider is inferred automatically from common model prefixes (e.g. `gemini-2.5-pro` → `"gemini"`, `claude-sonnet-4-20250514` → `"anthropic"`).
+  - Built-in providers: `"openai"` (defaults: `gpt-4o-mini`, `text-embedding-3-small`), `"gemini"` (defaults: `gemini-3.5-flash-lite`, `gemini-embedding-001`), and `"anthropic"` (default LLM: `claude-sonnet-4-20250514`), plus any custom provider registered on `provider_registry`. Provider is inferred automatically from common model prefixes (e.g. `gemini-2.5-pro` → `"gemini"`, `claude-sonnet-4-20250514` → `"anthropic"`).
 - `list_knowledge_bases(*, limit=None, offset=0) -> list[KnowledgeBaseInfo]`
 - `get_knowledge_base(kb_id) -> KnowledgeBaseInfo`
 - `get_knowledge_base_by_name(name) -> KnowledgeBaseInfo | None`

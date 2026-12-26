@@ -100,6 +100,12 @@ def ensure_session_defaults(default_api_url: str) -> None:
         "chat_limit": 10,
         "chat_min_score": 0.30,
         "chat_max_per_doc": 3,
+        "chat_search_mode": "hybrid",
+        "chat_rerank": False,
+        "chat_expand_neighbors": 0,
+        "chat_rewrite_query": False,
+        "chat_agentic": False,
+        "chat_max_agent_steps": 4,
         "chat_doc_filter": [],
         "chat_agent_scope_kb": None,
         "chat_override_provider": "Default",
@@ -135,6 +141,12 @@ def sync_chat_settings_for_target(
     st.session_state.chat_limit = int(min(100, max(1, limit)))
     st.session_state.chat_min_score = float(min(1.0, max(0.0, min_score)))
     st.session_state.chat_max_per_doc = int(min(50, max(1, max_per_doc)))
+    st.session_state.chat_search_mode = "hybrid"
+    st.session_state.chat_rerank = False
+    st.session_state.chat_expand_neighbors = 0
+    st.session_state.chat_rewrite_query = False
+    st.session_state.chat_agentic = False
+    st.session_state.chat_max_agent_steps = 4
     st.session_state.chat_doc_filter = []
     st.session_state.chat_agent_scope_kb = None
 

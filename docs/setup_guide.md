@@ -57,7 +57,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 # Default Providers & Models
 DEFAULT_LLM_PROVIDER=openai               # "openai" or "gemini"
 DEFAULT_EMBEDDING_PROVIDER=openai         # "openai" or "gemini"
-# DEFAULT_LLM_MODEL=gpt-3.5-turbo         # or e.g. gemini-2.5-flash
+# DEFAULT_LLM_MODEL=gpt-3.5-turbo         # or e.g. gemini-3.5-flash-lite
 # DEFAULT_EMBEDDING_MODEL=text-embedding-3-small  # or e.g. gemini-embedding-001
 DEFAULT_CHUNKING_STRATEGY=recursive       # "recursive" or "llm"
 
