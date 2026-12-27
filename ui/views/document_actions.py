@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Dict, List
 
 import streamlit as st
 
+from doc_intelligence.ingestion.extractors import DocumentExtractor
 from ui.api import SUPPORTED_UPLOAD_EXTENSIONS, api_request
 from ui.components import (
     centered_columns,
@@ -95,7 +97,9 @@ def render_ingestion_panel(base_url: str, active_kb: Dict[str, Any]) -> None:
     """Render the file upload and raw text note ingestion panel."""
     with st.container(border=True):
         st.subheader("Ingest Knowledge")
-        tab_upload, tab_paste = st.tabs(["Upload Files", "Paste Text / Note"])
+        tab_upload, tab_paste, tab_ocr = st.tabs(
+            ["Upload Files", "Paste Text / Note", "OCR Preview"]
+        )
 
         with tab_upload:
             uploads = st.file_uploader(
@@ -224,6 +228,94 @@ def render_ingestion_panel(base_url: str, active_kb: Dict[str, Any]) -> None:
                             st.session_state._paste_form_nonce = paste_nonce + 1
                             st.rerun()
 
+        with tab_ocr:
+            st.caption(
+                "Run offline **RapidOCR** locally on a scanned PDF or image to preview extracted text before indexing."
+            )
+            ocr_file = st.file_uploader(
+                "Drop an image or PDF to test OCR",
+                type=["pdf", "png", "jpg", "jpeg", "webp"],
+                accept_multiple_files=False,
+                key=f"ocr_preview_uploader_{active_kb['id']}",
+            )
+            oc1, oc2 = st.columns([2, 1])
+            preview_strategy = oc1.selectbox(
+                "Preview OCR Strategy",
+                options=["auto", "always", "never"],
+                index=0,
+                key="ocr_preview_strategy_opt",
+            )
+            run_preview = oc2.button(
+                "Run OCR Preview",
+                type="primary",
+                disabled=ocr_file is None,
+                key="run_ocr_preview_btn",
+                **icon_kwargs(st.button, ":material/document_scanner:"),
+                **stretch_kwargs(st.button),
+            )
+            if run_preview and ocr_file is not None:
+                with st.spinner(f"Running offline OCR on {ocr_file.name}..."):
+                    try:
+                        extractor = DocumentExtractor()
+                        extracted_doc = asyncio.run(
+                            extractor.extract_document_async(
+                                ocr_file.getvalue(),
+                                ocr_file.name,
+                                ocr_strategy=preview_strategy,
+                            )
+                        )
+                        st.session_state._ocr_preview = {
+                            "filename": ocr_file.name,
+                            "text": extracted_doc.full_text,
+                            "blocks": len(extracted_doc.blocks),
+                            "pages": extracted_doc.metadata.get("page_count"),
+                            "strategy": preview_strategy,
+                        }
+                    except Exception as exc:
+                        st.session_state._ocr_preview = None
+                        st.error(f"OCR preview failed: {exc}")
+
+            preview_data = st.session_state.get("_ocr_preview")
+            if preview_data:
+                p_pills = [
+                    pill_html(preview_data["filename"], "indigo"),
+                    pill_html(f"strategy: {preview_data['strategy']}", "slate"),
+                    pill_html(f"{len(preview_data['text']):,} chars", "emerald"),
+                    pill_html(f"{preview_data['blocks']} block(s)", "slate"),
+                ]
+                if preview_data.get("pages"):
+                    p_pills.append(pill_html(f"{preview_data['pages']} page(s)", "slate"))
+                st.markdown(
+                    f'<div class="di-pills">{"".join(p_pills)}</div>',
+                    unsafe_allow_html=True,
+                )
+                edited_text = st.text_area(
+                    "Extracted Text Preview",
+                    value=preview_data["text"],
+                    height=200,
+                    key="ocr_preview_text_area",
+                )
+                if st.button(
+                    "Index Extracted Text into KB",
+                    key="ocr_preview_index_btn",
+                    **icon_kwargs(st.button, ":material/library_add:"),
+                ):
+                    target_name = f"{Path(preview_data['filename']).stem}_ocr.txt"
+                    payload = [
+                        ("files", (target_name, edited_text.encode("utf-8"), "text/plain"))
+                    ]
+                    if upload_files_to_kb(
+                        base_url,
+                        active_kb["id"],
+                        payload,
+                        chunking_strategy="KB default",
+                        metadata_text=json.dumps({"ocr_source": preview_data["filename"]}),
+                        async_process=False,
+                        deduplicate=True,
+                    ):
+                        st.session_state._ocr_preview = None
+                        st.rerun()
+
 
 def render_document_card(
     base_url: str,
@@ -270,6 +362,19 @@ def render_document_card(
                 short_hash = (doc.get("content_hash") or "")[:12] or "—"
                 d_cols[2].caption(f"**SHA-256:** `{short_hash}`")
 
+                reproc_opts = st.columns(2)
+                reproc_ocr = reproc_opts[0].selectbox(
+                    "Reprocess OCR",
+                    options=["auto", "always", "never"],
+                    index=0,
+                    key=f"doc_reproc_ocr_{doc_id}",
+                )
+                reproc_vision = reproc_opts[1].toggle(
+                    "Vision fallback",
+                    value=False,
+                    key=f"doc_reproc_vision_{doc_id}",
+                )
+
                 ai_cols = st.columns(2)
                 if ai_cols[0].button(
                     "AI Summarize & Tag",
@@ -300,6 +405,10 @@ def render_document_card(
                             base_url,
                             "POST",
                             f"/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}/reprocess",
+                            params={
+                                "ocr_strategy": reproc_ocr,
+                                "vision_extraction": str(reproc_vision).lower(),
+                            },
                             timeout=180,
                         )
                     if reproc_res:

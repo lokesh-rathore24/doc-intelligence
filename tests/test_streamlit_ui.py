@@ -310,12 +310,19 @@ def test_streamlit_open_landing_rag_controls_and_doc_ai_actions(
     assert search_payload["rerank"] is True
     assert search_payload["expand_neighbors"] == 1
 
-    # 4. Documents view exposes valid OCR options + Reindex, Summarize, Reprocess, Extract JSON
+    # 4. Documents view exposes valid OCR options, OCR Preview tab, and Reprocess OCR controls
     doc_nav = [b for b in at.sidebar.button if b.label == "Documents"][0]
     doc_nav.click().run(timeout=15)
     assert not at.exception
     ocr_box = [s for s in at.main.selectbox if "OCR Strategy" in s.label][0]
     assert ocr_box.options == ["auto", "always", "never"]
+    preview_ocr_box = [s for s in at.main.selectbox if s.label == "Preview OCR Strategy"][0]
+    assert preview_ocr_box.options == ["auto", "always", "never"]
+    assert any(b.label == "Run OCR Preview" for b in at.main.button)
+    reproc_ocr_box = [s for s in at.main.selectbox if s.label == "Reprocess OCR"][0]
+    assert reproc_ocr_box.options == ["auto", "always", "never"]
+    reproc_ocr_box.set_value("always")
+    [t for t in at.main.toggle if t.label == "Vision fallback"][0].set_value(True)
 
     [b for b in at.main.button if b.label == "AI Summarize & Tag"][0].click().run(timeout=15)
     assert not at.exception
