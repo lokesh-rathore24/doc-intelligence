@@ -1023,14 +1023,71 @@ class AsyncDocIntelligence:
                     failed_doc.error_message = str(exc)
             raise
 
-    async def retry_failed_documents(self, kb_id: str) -> List[DocumentInfo]:
+    async def retry_document(
+        self,
+        document_id: str,
+        *,
+        kb_id: Optional[str] = None,
+        chunking_strategy: Optional[str] = None,
+        ocr_strategy: Optional[str] = None,
+        vision_extraction: Optional[bool] = None,
+        auto_enrich: bool = False,
+    ) -> DocumentInfo:
+        """Retry indexing a single failed (or stuck pending) document."""
+        await self.initialize()
+        async with self.database.session() as session:
+            doc = await self.doc_repo.get_or_raise(
+                session, document_id, knowledge_base_id=kb_id
+            )
+            if doc.status not in ("failed", "pending"):
+                raise ValidationError(
+                    f"Document '{document_id}' has status '{doc.status}'; only 'failed' or 'pending' documents can be retried"
+                )
+            target_kb_id = doc.knowledge_base_id
+        return await self.reprocess_document(
+            document_id,
+            kb_id=target_kb_id,
+            chunking_strategy=chunking_strategy,
+            ocr_strategy=ocr_strategy,
+            vision_extraction=vision_extraction,
+            auto_enrich=auto_enrich,
+        )
+
+    async def retry_failed_documents(
+        self,
+        kb_id: str,
+        *,
+        chunking_strategy: Optional[str] = None,
+        ocr_strategy: Optional[str] = None,
+        vision_extraction: Optional[bool] = None,
+        auto_enrich: bool = False,
+    ) -> List[DocumentInfo]:
         """Retry indexing all documents with status='failed' in a knowledge base."""
         await self.initialize()
         failed_docs = await self.list_documents(kb_id, status="failed")
         results: List[DocumentInfo] = []
         for doc_info in failed_docs:
-            if doc_info.file_path and not doc_info.file_path.startswith("memory://"):
-                results.append(await self.reprocess_document(doc_info.id, kb_id=kb_id))
+            if not doc_info.file_path or doc_info.file_path.startswith("memory://"):
+                continue
+            try:
+                results.append(
+                    await self.reprocess_document(
+                        doc_info.id,
+                        kb_id=kb_id,
+                        chunking_strategy=chunking_strategy,
+                        ocr_strategy=ocr_strategy,
+                        vision_extraction=vision_extraction,
+                        auto_enrich=auto_enrich,
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Retry failed for doc_id=%s kb_id=%s filename=%s: %s",
+                    doc_info.id,
+                    kb_id,
+                    doc_info.filename,
+                    exc,
+                )
         return results
 
     async def reindex_knowledge_base(self, kb_id: str) -> List[DocumentInfo]:
@@ -1965,8 +2022,45 @@ class DocIntelligence:
             )
         )
 
-    def retry_failed_documents(self, kb_id: str) -> List[DocumentInfo]:
-        return self._run(self._async_client.retry_failed_documents(kb_id))
+    def retry_document(
+        self,
+        document_id: str,
+        *,
+        kb_id: Optional[str] = None,
+        chunking_strategy: Optional[str] = None,
+        ocr_strategy: Optional[str] = None,
+        vision_extraction: Optional[bool] = None,
+        auto_enrich: bool = False,
+    ) -> DocumentInfo:
+        return self._run(
+            self._async_client.retry_document(
+                document_id,
+                kb_id=kb_id,
+                chunking_strategy=chunking_strategy,
+                ocr_strategy=ocr_strategy,
+                vision_extraction=vision_extraction,
+                auto_enrich=auto_enrich,
+            )
+        )
+
+    def retry_failed_documents(
+        self,
+        kb_id: str,
+        *,
+        chunking_strategy: Optional[str] = None,
+        ocr_strategy: Optional[str] = None,
+        vision_extraction: Optional[bool] = None,
+        auto_enrich: bool = False,
+    ) -> List[DocumentInfo]:
+        return self._run(
+            self._async_client.retry_failed_documents(
+                kb_id,
+                chunking_strategy=chunking_strategy,
+                ocr_strategy=ocr_strategy,
+                vision_extraction=vision_extraction,
+                auto_enrich=auto_enrich,
+            )
+        )
 
     def reindex_knowledge_base(self, kb_id: str) -> List[DocumentInfo]:
         return self._run(self._async_client.reindex_knowledge_base(kb_id))

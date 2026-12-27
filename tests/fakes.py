@@ -480,6 +480,30 @@ class FakeUIBackend:
             doc = next(d for d in self.docs[kb_id] if d["id"] == doc_id)
             return FakeUIResponse(json_data=doc)
 
+        if method == "POST" and path.endswith("/retry"):
+            parts = path.split("/")
+            kb_id, doc_id = parts[-4], parts[-2]
+            doc = next(d for d in self.docs[kb_id] if d["id"] == doc_id)
+            doc["status"] = "ready"
+            doc["error_message"] = None
+            return FakeUIResponse(json_data=doc)
+
+        if method == "POST" and path.endswith("/documents/retry-failed"):
+            kb_id = path.split("/")[-3]
+            retried = []
+            for doc in self.docs.get(kb_id, []):
+                if doc.get("status") == "failed":
+                    doc["status"] = "ready"
+                    doc["error_message"] = None
+                    retried.append(doc)
+            return FakeUIResponse(
+                json_data={
+                    "knowledge_base_id": kb_id,
+                    "total": len(retried),
+                    "documents": retried,
+                }
+            )
+
         if method == "POST" and path.endswith("/summarize"):
             parts = path.split("/")
             kb_id, doc_id = parts[-4], parts[-2]

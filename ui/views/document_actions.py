@@ -354,6 +354,27 @@ def render_document_card(
             if doc.get("error_message"):
                 st.error(f"Error: {doc['error_message']}")
 
+            if status == "failed":
+                if st.button(
+                    "Retry Indexing",
+                    key=f"doc_retry_btn_{doc_id}",
+                    type="primary",
+                    **icon_kwargs(st.button, ":material/replay:"),
+                ):
+                    with st.spinner(f"Retrying indexing for {fname}..."):
+                        retry_res = api_request(
+                            base_url,
+                            "POST",
+                            f"/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}/retry",
+                            timeout=180,
+                        )
+                    if retry_res:
+                        set_flash_toast(
+                            f"Re-indexed '{fname}'",
+                            icon=":material/check_circle:",
+                        )
+                        st.rerun()
+
             meta = doc.get("metadata") or {}
             with st.expander("Document Details, AI Actions & Metadata", expanded=False):
                 d_cols = st.columns(3)

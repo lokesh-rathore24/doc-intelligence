@@ -350,10 +350,81 @@ async def test_reprocess_reindex_concurrent_ingest_and_pagination(tmp_path: Path
         Path(failed_docs[0].file_path).write_text(
             "<html><p>Recovered page content</p></html>", encoding="utf-8"
         )
+        retried_one = await client.retry_document(failed_docs[0].id, kb_id=kb1.id)
+        assert retried_one.status == "ready"
+
+        from doc_intelligence import ValidationError
+
+        with pytest.raises(ValidationError):
+            await client.retry_document(retried_one.id, kb_id=kb1.id)
+
+        # Bulk retry continues cleanly even if one failed file stays broken
+        (doc_dir / "bad2.html").write_text("<html><script>z</script></html>", encoding="utf-8")
+        (doc_dir / "bad3.html").write_text("<html><script>y</script></html>", encoding="utf-8")
+        await client.ingest_directory(kb1.id, doc_dir, max_concurrency=3, on_error="skip")
+        still_failed = await client.list_documents(kb1.id, status="failed")
+        assert len(still_failed) == 2
+        Path(still_failed[0].file_path).write_text(
+            "<html><p>Recovered second doc</p></html>", encoding="utf-8"
+        )
         retried = await client.retry_failed_documents(kb1.id)
         assert len(retried) == 1
         assert retried[0].status == "ready"
+        assert len(await client.list_documents(kb1.id, status="failed")) == 1
 
         await client.create_agent("Ag1", system_prompt="p1", knowledge_base_id=kb1.id)
         await client.create_agent("Ag2", system_prompt="p2", knowledge_base_id=kb2.id)
         assert len(await client.list_agents(limit=1, offset=1)) == 1
+
+
+@pytest.mark.asyncio
+async def test_rapidocr_offline_extraction_and_sync_retry_facade(tmp_path: Path):
+    pytest.importorskip("rapidocr_onnxruntime")
+    from PIL import Image, ImageDraw, ImageFont
+
+    from doc_intelligence import DocIntelligence, ExtractionError, ValidationError
+
+    # Render clear text onto an in-memory PNG
+    img = Image.new("RGB", (480, 120), color="white")
+    draw = ImageDraw.Draw(img)
+    draw.text(
+        (20, 40), "INVOICE 9842 TOTAL 499 USD", fill="black", font=ImageFont.load_default()
+    )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    extractor = DocumentExtractor()
+    doc = await extractor.extract_document_async(
+        png_bytes, "invoice.png", ocr_strategy="auto"
+    )
+    assert "9842" in doc.full_text
+    assert "499" in doc.full_text
+
+    # ocr_strategy="never" without vision raises ExtractionError
+    with pytest.raises(ExtractionError):
+        await extractor.extract_document_async(
+            png_bytes, "invoice.png", ocr_strategy="never"
+        )
+
+    # Verify sync DocIntelligence retry_document / retry_failed_documents wrappers
+    with DocIntelligence(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'sync_retry.db'}",
+        storage_dir=str(tmp_path / "sync_uploads"),
+        openai_api_key="test-key",
+        openai_client=FakeAsyncOpenAI(),
+    ) as di:
+        kb = di.create_knowledge_base("Sync Retry KB")
+        with pytest.raises(ExtractionError):
+            di.upload_document(
+                kb.id, b"<html><script>bad</script></html>", filename="broken.html"
+            )
+        failed = di.list_documents(kb.id, status="failed")
+        assert len(failed) == 1
+        Path(failed[0].file_path).write_text(
+            "<html><p>Fixed sync doc</p></html>", encoding="utf-8"
+        )
+        retried = di.retry_document(failed[0].id, kb_id=kb.id)
+        assert retried.status == "ready"
+        with pytest.raises(ValidationError):
+            di.retry_document(retried.id, kb_id=kb.id)

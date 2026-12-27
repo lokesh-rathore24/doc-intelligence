@@ -339,3 +339,27 @@ def test_streamlit_open_landing_rag_controls_and_doc_ai_actions(
     [b for b in at.main.button if b.label == "Reprocess Document"][0].click().run(timeout=15)
     assert not at.exception
     assert any(u.endswith("/reprocess") for _, u in backend.requests_log)
+
+    # 5. Failed documents surface prominent Retry Indexing button and Retry Failed under failed filter
+    kb_id = next(iter(backend.kbs.keys()))
+    failed_doc = backend.seed_doc(kb_id, "doc-fail-1", "scan_broken.pdf", status="failed")
+    failed_doc["error_message"] = "OCR timeout"
+    at.run(timeout=15)
+    assert not at.exception
+    assert any(b.label == "Retry Indexing" for b in at.main.button)
+    assert any(b.label == "Retry Failed" for b in at.main.button)
+    [b for b in at.main.button if b.label == "Retry Indexing"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any(u.endswith("/doc-fail-1/retry") for _, u in backend.requests_log)
+    assert failed_doc["status"] == "ready"
+
+    # Filtering by status="failed" keeps Retry Failed visible and executes bulk retry
+    failed_doc2 = backend.seed_doc(kb_id, "doc-fail-2", "scan_broken_2.pdf", status="failed")
+    failed_doc2["error_message"] = "Rate limit"
+    at.session_state["doc_lib_status_filter"] = "failed"
+    at.run(timeout=15)
+    assert not at.exception
+    [b for b in at.main.button if b.label == "Retry Failed"][0].click().run(timeout=15)
+    assert not at.exception
+    assert any(u.endswith("/documents/retry-failed") for _, u in backend.requests_log)
+    assert failed_doc2["status"] == "ready"

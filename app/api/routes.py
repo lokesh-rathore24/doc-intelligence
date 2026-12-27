@@ -484,13 +484,50 @@ async def reindex_kb(
 )
 async def retry_failed_kb_documents(
     kb_id: str,
+    chunking_strategy: Optional[str] = Query(None),
+    ocr_strategy: Optional[str] = Query(None),
+    vision_extraction: Optional[bool] = Query(None),
+    auto_enrich: bool = Query(False),
     client: AsyncDocIntelligence = Depends(get_doc_intelligence),
 ):
     """Retry indexing all failed documents in a knowledge base."""
     try:
-        docs = await client.retry_failed_documents(kb_id)
+        docs = await client.retry_failed_documents(
+            kb_id,
+            chunking_strategy=chunking_strategy,
+            ocr_strategy=ocr_strategy,
+            vision_extraction=vision_extraction,
+            auto_enrich=auto_enrich,
+        )
         return DocumentListResponse(
             knowledge_base_id=kb_id, total=len(docs), documents=docs
+        )
+    except Exception as exc:
+        _raise_http_error(exc)
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/documents/{document_id}/retry",
+    response_model=DocumentInfo,
+)
+async def retry_kb_document(
+    kb_id: str,
+    document_id: str,
+    chunking_strategy: Optional[str] = Query(None),
+    ocr_strategy: Optional[str] = Query(None),
+    vision_extraction: Optional[bool] = Query(None),
+    auto_enrich: bool = Query(False),
+    client: AsyncDocIntelligence = Depends(get_doc_intelligence),
+):
+    """Retry indexing a single failed (or pending) document."""
+    try:
+        return await client.retry_document(
+            document_id,
+            kb_id=kb_id,
+            chunking_strategy=chunking_strategy,
+            ocr_strategy=ocr_strategy,
+            vision_extraction=vision_extraction,
+            auto_enrich=auto_enrich,
         )
     except Exception as exc:
         _raise_http_error(exc)

@@ -592,3 +592,83 @@ async def test_pipeline_emits_logs_without_leaking_secrets(tmp_path: Path, caplo
     full_log_text = "\n".join(r.getMessage() for r in caplog.records)
     assert secret_key not in full_log_text
     assert "Logged KB" in full_log_text
+
+
+@pytest.mark.asyncio
+async def test_fastapi_retry_document_and_bulk_retry_failed(api_client):
+    http, doc_intel, _ = api_client
+
+    kb_resp = await http.post("/api/v1/knowledge-bases", json={"name": "Retry KB"})
+    assert kb_resp.status_code == 201
+    kb_id = kb_resp.json()["id"]
+
+    # Upload one valid doc
+    ok_up = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        files=[("files", ("good.txt", b"Valid indexed document content.", "text/plain"))],
+    )
+    assert ok_up.status_code == 201
+    good_doc_id = ok_up.json()["documents"][0]["id"]
+
+    # Retrying an already-ready doc returns 400
+    bad_retry = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents/{good_doc_id}/retry"
+    )
+    assert bad_retry.status_code == 400
+
+    # Retrying a missing doc returns 404
+    missing_retry = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents/nonexistent-id/retry"
+    )
+    assert missing_retry.status_code == 404
+
+    # Upload two empty HTML files that fail extraction
+    f1 = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        files=[("files", ("empty1.html", b"<html><script>1</script></html>", "text/html"))],
+    )
+    assert f1.status_code == 400
+    f2 = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        files=[("files", ("empty2.html", b"<html><script>2</script></html>", "text/html"))],
+    )
+    assert f2.status_code == 400
+
+    failed_docs = await doc_intel.list_documents(kb_id, status="failed")
+    assert len(failed_docs) == 2
+    by_name = {d.filename: d for d in failed_docs}
+
+    # Fix empty1.html on disk and retry it individually via REST API
+    Path(by_name["empty1.html"].file_path).write_text(
+        "<html><p>Recovered single document</p></html>", encoding="utf-8"
+    )
+    single_retry = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents/{by_name['empty1.html'].id}/retry",
+        params={"ocr_strategy": "auto", "vision_extraction": "false"},
+    )
+    assert single_retry.status_code == 200
+    assert single_retry.json()["status"] == "ready"
+
+    # Upload another failing doc, fix one, leave the other broken -> bulk retry recovers 1
+    f3 = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        files=[("files", ("empty3.html", b"<html><script>3</script></html>", "text/html"))],
+    )
+    assert f3.status_code == 400
+    failed_after = await doc_intel.list_documents(kb_id, status="failed")
+    assert len(failed_after) == 2
+    target_fix = next(d for d in failed_after if d.filename == "empty2.html")
+    Path(target_fix.file_path).write_text(
+        "<html><p>Recovered via bulk retry</p></html>", encoding="utf-8"
+    )
+
+    bulk_retry = await http.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents/retry-failed",
+        params={"ocr_strategy": "auto"},
+    )
+    assert bulk_retry.status_code == 200
+    bulk_json = bulk_retry.json()
+    assert bulk_json["total"] == 1
+    assert bulk_json["documents"][0]["id"] == target_fix.id
+    assert bulk_json["documents"][0]["status"] == "ready"
+    assert len(await doc_intel.list_documents(kb_id, status="failed")) == 1

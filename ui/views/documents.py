@@ -166,10 +166,10 @@ def render_documents_view(
         and (status_filter == "All" or d.get("status") == status_filter)
     ]
 
-    if failed_count and status_filter == "All":
+    if failed_count and status_filter in ("All", "failed"):
         f_warn, f_btn = centered_columns([4, 1.3])
         f_warn.warning(
-            f"{failed_count} document(s) failed indexing. Expand details below or retry failed jobs."
+            f"{failed_count} document(s) failed indexing. Retry individual files below or retry all failed jobs."
         )
         if f_btn.button(
             "Retry Failed",
@@ -185,10 +185,12 @@ def render_documents_view(
                     timeout=180,
                 )
             if retried is not None:
-                set_flash_toast(
-                    f"Retried {retried.get('total', 0)} failed document(s)",
-                    icon=":material/replay:",
-                )
+                recovered = int(retried.get("total", 0))
+                still_failed = max(0, failed_count - recovered)
+                msg = f"Retried {recovered} document(s)"
+                if still_failed:
+                    msg += f" · {still_failed} still failed"
+                set_flash_toast(msg, icon=":material/replay:")
                 st.rerun()
 
     if not filtered_docs:
