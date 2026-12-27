@@ -394,6 +394,7 @@ Runnable scripts are available in [examples/](examples):
 - **[examples/ollama_local.py](examples/ollama_local.py)** — Run 100% locally with [Ollama](https://ollama.com) using `openai_base_url="http://localhost:11434/v1"` (no paid API key required).
 - **[examples/multi_kb_agents.py](examples/multi_kb_agents.py)** — Multi-KB Agents with cross-KB streaming and single-KB scoping.
 - **[examples/custom_vector_store.py](examples/custom_vector_store.py)** — Implementing a custom `BaseVectorStore` backend.
+- **[examples/llm_chunking_demo.py](examples/llm_chunking_demo.py)** — Standalone demo of recursive and LLM-based document chunking.
 
 ### CLI (`doc-intel`)
 
